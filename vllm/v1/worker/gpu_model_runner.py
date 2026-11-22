@@ -44,6 +44,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import copy_kv_blocks
 from vllm.distributed.parallel_state import (
     GraphCaptureContext,
     get_dcp_group,
+    get_mamba_sg_tp_info,
     get_pp_group,
     get_tp_group,
     graph_capture,
@@ -52,6 +53,7 @@ from vllm.distributed.parallel_state import (
 )
 from vllm.forward_context import (
     BatchDescriptor,
+    get_forward_context,
     set_forward_context,
 )
 from vllm.logger import init_logger
@@ -62,6 +64,7 @@ from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_ma
 from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
     RoutedExpertsCapturer,
 )
+from vllm.model_executor.layers.mamba.mamba_utils import MAMBA_SPLIT_COMMUNICATION_KEY
 from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
     initialize_mamba_ssu_backend,
 )
@@ -137,6 +140,10 @@ from vllm.v1.attention.backends.linear_attn import (
     BailingLinearAttentionMetadataBuilder,
 )
 from vllm.v1.attention.backends.mamba2_attn import Mamba2AttentionMetadataBuilder
+from vllm.v1.attention.backends.mamba_attn import (
+    MambaGateBatchMetadata,
+    split_mamba_decodes_and_prefills,
+)
 from vllm.v1.attention.backends.utils import (
     NULL_BLOCK_ID,
     create_fast_prefill_custom_backend,
@@ -459,6 +466,16 @@ class GPUModelRunner(
         self.lora_config = vllm_config.lora_config
         self.load_config = vllm_config.load_config
         self.parallel_config = vllm_config.parallel_config
+        self.is_mamba_gate_worker = (
+            self.parallel_config.enable_mamba_sg_tp
+            and get_mamba_sg_tp_info().role == "gate"
+        )
+        self.mamba_split_width = (
+            vllm_config.model_config.hf_config.intermediate_size
+            if self.parallel_config.enable_mamba_sg_tp
+            and self.parallel_config.tensor_parallel_size_ssm
+            else 0
+        )
         self.scheduler_config = vllm_config.scheduler_config
         self.speculative_config = vllm_config.speculative_config
         self.observability_config = vllm_config.observability_config
@@ -1097,6 +1114,15 @@ class GPUModelRunner(
         )
         return model_kwargs
 
+    def _allocate_mamba_split_workspace(self, num_tokens: int) -> torch.Tensor | None:
+        if not self.mamba_split_width:
+            return None
+        return torch.empty(
+            (num_tokens, 2, self.mamba_split_width),
+            dtype=torch.float32,
+            device=self.device,
+        )
+
     def _may_reorder_batch(self, scheduler_output: "SchedulerOutput") -> None:
         """
         Update the order of requests in the batch based on the attention
@@ -1107,14 +1133,6 @@ class GPUModelRunner(
         Args:
             scheduler_output: The scheduler output.
         """
-        # Attention free models have zero kv_cache_groups, however models
-        # like Mamba are also attention free but use the kv_cache for
-        # keeping its internal state. This is why we check the number
-        # of kv_cache groups instead of solely checking
-        # for self.model_config.is_attention_free.
-        if len(self.kv_cache_config.kv_cache_groups) == 0:
-            return
-
         if self.reorder_batch_threshold is not None:
             reorder_batch_to_split_decodes_and_prefills(
                 self.input_batch,
@@ -2273,6 +2291,24 @@ class GPUModelRunner(
         """
         # Attention metadata is not needed for attention free models
         if len(self.kv_cache_config.kv_cache_groups) == 0:
+            if self.is_mamba_gate_worker and num_scheduled_tokens is not None:
+                is_prefilling = (
+                    self.input_batch.num_computed_tokens_cpu_tensor[:num_reqs]
+                    < self.input_batch.num_prompt_tokens_cpu_tensor[:num_reqs]
+                )
+                _, _, num_decode_tokens, num_prefill_tokens = (
+                    split_mamba_decodes_and_prefills(
+                        self.query_start_loc.cpu[: num_reqs + 1],
+                        is_prefilling,
+                        self.optimistic_seq_lens_cpu[:num_reqs],
+                        num_tokens,
+                    )
+                )
+                return {
+                    MambaGateBatchMetadata.KEY: MambaGateBatchMetadata(
+                        num_decode_tokens, num_prefill_tokens
+                    )
+                }, None
             return {}, None
 
         num_tokens_padded = num_tokens_padded or num_tokens
@@ -4378,6 +4414,10 @@ class GPUModelRunner(
                 defer_finalize=defer_kv_connector_finalize,
             ) as kv_connector_output,
         ):
+            if self.mamba_split_width:
+                get_forward_context().additional_kwargs[
+                    MAMBA_SPLIT_COMMUNICATION_KEY
+                ] = self._allocate_mamba_split_workspace(num_tokens_unpadded)
             model_output = self._model_forward(
                 input_ids=input_ids,
                 positions=positions,
@@ -6403,9 +6443,12 @@ class GPUModelRunner(
                             self.encoder_cache[f"tmp_{i}"] = output
 
         # Add `is_profile` here to pre-allocate communication buffers
+        # Account for the shared log/sign buffer without running collectives.
+        mamba_workspace = self._allocate_mamba_split_workspace(self.max_num_tokens)
         hidden_states, last_hidden_states = self._dummy_run(
             self.max_num_tokens, is_profile=True
         )
+        del mamba_workspace
         if get_pp_group().is_last_rank:
             if self.is_pooling_model:
                 output = self._dummy_pooler_run(hidden_states)
@@ -7087,10 +7130,9 @@ class GPUModelRunner(
             group.get_metadata_builder().reorder_batch_threshold
             for group in self._attn_group_iterator()
         ]
-        # If there are no attention groups (attention-free model) or no backend
-        # reports a threshold, leave reordering disabled.
         if len(reorder_batch_thresholds) == 0:
-            self.reorder_batch_threshold = None
+            # The cache-free gate worker must still pack tokens like Mamba1.
+            self.reorder_batch_threshold = 1 if self.is_mamba_gate_worker else None
             return
         self.reorder_batch_threshold = reduce(min_none_high, reorder_batch_thresholds)  # type: ignore[assignment]
 

@@ -12,6 +12,7 @@ from typing_extensions import TypeIs
 
 import vllm.envs as envs
 from vllm.distributed import (
+    GroupCoordinator,
     divide,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
@@ -44,6 +45,17 @@ from vllm.model_executor.utils import set_weight_attrs
 from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
+
+
+def _linear_tp_rank_and_size(
+    disable_tp: bool, tp_group: GroupCoordinator | None
+) -> tuple[int, int]:
+    if disable_tp:
+        return 0, 1
+    if tp_group is not None:
+        return tp_group.rank_in_group, tp_group.world_size
+    return get_tensor_model_parallel_rank(), get_tensor_model_parallel_world_size()
+
 
 WEIGHT_LOADER_V2_SUPPORTED = [
     "UnquantizedLinearMethod",
@@ -240,6 +252,7 @@ class LinearBase(PluggableLayer):
         prefix: Prefix for parameter names.
         return_bias: If true, return bias together with outputs in forward pass.
         disable_tp: If true, tensor parallelism will be disabled for this layer.
+        tp_group: Use this group in place of the default tensor parallel group.
     """
 
     def __init__(
@@ -254,6 +267,7 @@ class LinearBase(PluggableLayer):
         *,
         return_bias: bool = True,
         disable_tp: bool = False,
+        tp_group: GroupCoordinator | None = None,
     ):
         super().__init__()
 
@@ -277,8 +291,8 @@ class LinearBase(PluggableLayer):
             raise ValueError("All linear layers should support quant method.")
         self.return_bias = return_bias
         self.disable_tp = disable_tp
-        self.tp_rank = get_tensor_model_parallel_rank() if not disable_tp else 0
-        self.tp_size = get_tensor_model_parallel_world_size() if not disable_tp else 1
+        self.tp_group = tp_group if not disable_tp else None
+        self.tp_rank, self.tp_size = _linear_tp_rank_and_size(disable_tp, tp_group)
 
     def update_param_tp_status(self):
         for param in self.parameters():
@@ -433,10 +447,10 @@ class ColumnParallelLinear(LinearBase):
         *,
         return_bias: bool = True,
         disable_tp: bool = False,
+        tp_group: GroupCoordinator | None = None,
     ):
         # Divide the weight matrix along the last dimension.
-        self.tp_rank = get_tensor_model_parallel_rank() if not disable_tp else 0
-        self.tp_size = get_tensor_model_parallel_world_size() if not disable_tp else 1
+        self.tp_rank, self.tp_size = _linear_tp_rank_and_size(disable_tp, tp_group)
         self.input_size_per_partition = input_size
         self.output_size_per_partition = divide(output_size, self.tp_size)
         self.output_partition_sizes = [self.output_size_per_partition]
@@ -456,6 +470,7 @@ class ColumnParallelLinear(LinearBase):
             prefix,
             return_bias=return_bias,
             disable_tp=disable_tp,
+            tp_group=tp_group,
         )
 
         self._maybe_allow_fp8_block_shape_mismatch()
@@ -559,7 +574,15 @@ class ColumnParallelLinear(LinearBase):
 
         if self.gather_output and self.tp_size > 1:
             # All-gather across the partitions.
-            output = tensor_model_parallel_all_gather(output_parallel)
+            if self.tp_group is None:
+                output = tensor_model_parallel_all_gather(output_parallel)
+            else:
+                shard = output_parallel.contiguous()
+                shards = [torch.empty_like(shard) for _ in range(self.tp_size)]
+                torch.distributed.all_gather(
+                    shards, shard, group=self.tp_group.device_group
+                )
+                output = torch.cat(shards, dim=-1)
         else:
             output = output_parallel
 
@@ -616,10 +639,10 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
         *,
         return_bias: bool = True,
         disable_tp: bool = False,
+        tp_group: GroupCoordinator | None = None,
     ):
         self.output_sizes = output_sizes
-        self.tp_size = get_tensor_model_parallel_world_size() if not disable_tp else 1
-        self.tp_rank = get_tensor_model_parallel_rank() if not disable_tp else 0
+        self.tp_rank, self.tp_size = _linear_tp_rank_and_size(disable_tp, tp_group)
 
         assert all(output_size % self.tp_size == 0 for output_size in output_sizes)
         super().__init__(
@@ -633,6 +656,7 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
             prefix=prefix,
             return_bias=return_bias,
             disable_tp=disable_tp,
+            tp_group=tp_group,
         )
 
     def validate_shard_id(self, shard_id: Any) -> TypeIs[int | tuple[int, ...] | None]:
@@ -1583,10 +1607,10 @@ class RowParallelLinear(LinearBase):
         *,
         return_bias: bool = True,
         disable_tp: bool = False,
+        tp_group: GroupCoordinator | None = None,
     ):
         # Divide the weight matrix along the first dimension.
-        self.tp_rank = get_tensor_model_parallel_rank() if not disable_tp else 0
-        self.tp_size = get_tensor_model_parallel_world_size() if not disable_tp else 1
+        self.tp_rank, self.tp_size = _linear_tp_rank_and_size(disable_tp, tp_group)
         self.input_size_per_partition = divide(input_size, self.tp_size)
         self.output_size_per_partition = output_size
         self.output_partition_sizes = [output_size]
@@ -1601,6 +1625,7 @@ class RowParallelLinear(LinearBase):
             prefix,
             return_bias=return_bias,
             disable_tp=disable_tp,
+            tp_group=tp_group,
         )
 
         self.input_is_parallel = input_is_parallel
@@ -1688,7 +1713,11 @@ class RowParallelLinear(LinearBase):
         output_parallel = self.quant_method.apply(self, input_parallel, bias_)
 
         if self.reduce_results and self.tp_size > 1:
-            output = tensor_model_parallel_all_reduce(output_parallel)
+            if self.tp_group is None:
+                output = tensor_model_parallel_all_reduce(output_parallel)
+            else:
+                output = output_parallel.contiguous()
+                torch.distributed.all_reduce(output, group=self.tp_group.device_group)
         else:
             output = output_parallel
 

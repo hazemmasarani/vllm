@@ -1804,9 +1804,14 @@ def generate_scheduler_kv_cache_config(
     assert all(
         [cfg.num_blocks == kv_cache_configs[0].num_blocks for cfg in kv_cache_configs]
     )
-    # All workers have the same kv_cache_config except layer names, so use
-    # an arbitrary one to initialize the scheduler.
-    cfg = copy.deepcopy(kv_cache_configs[0])
+    # A cache-free worker has no groups. Use a worker with cache groups
+    # when the model has state for the scheduler to manage.
+    cfg = copy.deepcopy(
+        next(
+            (cfg for cfg in kv_cache_configs if cfg.kv_cache_groups),
+            kv_cache_configs[0],
+        )
+    )
     for group in cfg.kv_cache_groups:
         if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs):
             # All layers in the UniformTypeKVCacheSpecs have the same type,
@@ -2010,6 +2015,9 @@ def _project_kv_cache_groups_to_worker(
     Returns:
         The projected KV cache groups containing only this worker's layers.
     """
+    if not worker_spec:
+        return []
+
     projected_groups: list[KVCacheGroupSpec] = []
     for group in global_kv_cache_groups:
         worker_layer_names = [
@@ -2056,8 +2064,8 @@ def get_kv_cache_configs(
     4. Generate the KV cache configs for each worker based on the KV cache
        grouping strategy. (This is reasonable because the layer ratio of
        different PP stages are similar.)
-    5. Change the num_blocks of each worker to the smallest among all workers
-       and shrink tensor sizes proportionally to avoid allocating unused memory.
+    5. Use the smallest block count among workers with cache and shrink their
+       tensor sizes proportionally to avoid allocating unused memory.
 
     Args:
         vllm_config: The global VllmConfig
@@ -2150,11 +2158,11 @@ def get_kv_cache_configs(
             )
         )
 
-    # Change the num_blocks of each rank to the smallest among all ranks.
-    # We also need to shrink the tensor size proportionally to avoid
-    # allocating unused memory.
+    # Use the smallest cache capacity among workers that allocate cache.
+    # Cache-free workers share the block count but do not limit capacity.
     min_num_blocks = min(
-        kv_cache_config.num_blocks for kv_cache_config in kv_cache_configs
+        (cfg.num_blocks for cfg in kv_cache_configs if cfg.kv_cache_groups),
+        default=1,
     )
     for kv_cache_config in kv_cache_configs:
         num_blocks_old = kv_cache_config.num_blocks

@@ -1871,6 +1871,28 @@ def test_get_kv_cache_configs_attention_free():
     ]
 
 
+def test_get_kv_cache_configs_with_cache_free_worker():
+    vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=16))
+    spec = MambaSpec(
+        block_size=16,
+        shapes=((2, 8), (8, 4)),
+        dtypes=(torch.bfloat16, torch.bfloat16),
+    )
+    configs = get_kv_cache_configs(
+        vllm_config, [{}, {"mixer": spec}], [0, spec.page_size_bytes * 10]
+    )
+
+    assert configs[0] == KVCacheConfig(
+        num_blocks=10, kv_cache_tensors=[], kv_cache_groups=[]
+    )
+    assert configs[1].kv_cache_tensors == [
+        KVCacheTensor(size=spec.page_size_bytes * 10, shared_by=["mixer"])
+    ]
+    scheduler_config = generate_scheduler_kv_cache_config(configs)
+    assert scheduler_config.num_blocks == 10
+    assert scheduler_config.kv_cache_groups == [KVCacheGroupSpec(["mixer"], spec)]
+
+
 def test_generate_uniform_type_kv_cache_specs():
     # All layers are full attention, can be merged
     kv_cache_specs = {

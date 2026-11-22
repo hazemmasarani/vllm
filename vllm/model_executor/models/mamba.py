@@ -4,17 +4,20 @@
 
 from collections.abc import Iterable
 from itertools import islice
+from math import lcm
 
 import torch
 from torch import nn
 from transformers import MambaConfig
 
 from vllm.compilation.decorators import support_torch_compile
-from vllm.config import CacheConfig, ModelConfig, VllmConfig
-from vllm.distributed.parallel_state import get_pp_group
+from vllm.config import CacheConfig, ModelConfig, VllmConfig, get_current_vllm_config
+from vllm.distributed.parallel_state import get_mamba_sg_tp_info, get_pp_group
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.mamba_mixer import MambaMixer
+from vllm.model_executor.layers.mamba.mamba_mixer_gate import MambaMixerGate
+from vllm.model_executor.layers.mamba.mamba_mixer_ssm import MambaMixerSSM
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateCopyFunc,
     MambaStateCopyFuncCalculator,
@@ -23,6 +26,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import (
+    DEFAULT_VOCAB_PADDING_SIZE,
     ParallelLMHead,
     VocabParallelEmbedding,
 )
@@ -60,7 +64,13 @@ class MambaDecoderLayer(nn.Module):
         self.is_falcon_mamba = config.model_type == "falcon_mamba"
         self.is_lora_enabled = is_lora_enabled
         mixer_rms_eps = config.mixer_rms_eps if self.is_falcon_mamba else None
-        self.mixer = MambaMixer(
+        mixer_cls = MambaMixer
+        if get_current_vllm_config().parallel_config.enable_mamba_sg_tp:
+            info = get_mamba_sg_tp_info()
+            if not info.enabled or info.role not in ("gate", "ssm"):
+                raise RuntimeError("Mamba gate/SSM role is not initialized")
+            mixer_cls = MambaMixerGate if info.role == "gate" else MambaMixerSSM
+        self.mixer = mixer_cls(
             hidden_size=config.hidden_size,
             ssm_state_size=config.state_size,
             conv_kernel_size=config.conv_kernel,
@@ -92,7 +102,7 @@ class MambaDecoderLayer(nn.Module):
         else:
             hidden_states, residual = self.norm(hidden_states, residual)
 
-        output = torch.empty_like(hidden_states)
+        output = torch.empty_like(hidden_states, memory_format=torch.contiguous_format)
         self.mixer(hidden_states, output)
         return output, residual
 
@@ -102,7 +112,32 @@ class MambaModel(nn.Module):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
 
+        parallel_config = vllm_config.parallel_config
         config = vllm_config.model_config.hf_config
+        vocab_padding = DEFAULT_VOCAB_PADDING_SIZE
+        if parallel_config.enable_mamba_sg_tp:
+            gate = parallel_config.tensor_parallel_size_gate
+            ssm = parallel_config.tensor_parallel_size_ssm
+            assert gate is not None and ssm is not None
+            if config.intermediate_size % gate or (
+                ssm and config.intermediate_size % ssm
+            ):
+                raise ValueError(
+                    f"Mamba intermediate size {config.intermediate_size} must be "
+                    f"divisible by each active branch size (gate={gate}, SSM={ssm})"
+                )
+            if ssm and (
+                not vllm_config.model_config.enforce_eager
+                or parallel_config.use_ubatching
+                or vllm_config.speculative_config is not None
+                or vllm_config.use_v2_model_runner
+            ):
+                raise ValueError(
+                    "Mamba split communication requires --enforce-eager and the "
+                    "V1 GPU model runner, without microbatching or speculative decoding"
+                )
+            vocab_padding = lcm(vocab_padding, parallel_config.tensor_parallel_size)
+
         model_config = vllm_config.model_config
         cache_config = vllm_config.cache_config
         quant_config = vllm_config.quant_config
@@ -116,6 +151,7 @@ class MambaModel(nn.Module):
         self.embeddings = VocabParallelEmbedding(
             self.vocab_size,
             config.hidden_size,
+            padding_size=vocab_padding,
         )
 
         self.start_layer, self.end_layer, self.layers = make_layers(
@@ -194,6 +230,7 @@ class MambaForCausalLM(
             self.lm_head = ParallelLMHead(
                 config.vocab_size,
                 config.hidden_size,
+                padding_size=self.backbone.embeddings.padding_size,
                 prefix=maybe_prefix(prefix, "lm_head"),
             )
 
@@ -240,7 +277,12 @@ class MambaForCausalLM(
         hf_config = vllm_config.model_config.hf_config
 
         return MambaStateShapeCalculator.mamba1_state_shape(
-            tp_world_size=parallel_config.tensor_parallel_size,
+            tp_world_size=(
+                parallel_config.tensor_parallel_size_ssm
+                if parallel_config.enable_mamba_sg_tp
+                and parallel_config.tensor_parallel_size_ssm
+                else parallel_config.tensor_parallel_size
+            ),
             intermediate_size=hf_config.intermediate_size,
             state_size=hf_config.state_size,
             conv_kernel=hf_config.conv_kernel,
@@ -261,5 +303,43 @@ class MambaForCausalLM(
         return logits
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        loader = AutoWeightsLoader(self)
-        return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
+        if not self.vllm_config.parallel_config.enable_mamba_sg_tp:
+            return AutoWeightsLoader(self).load_weights(
+                weights, mapper=self.hf_to_vllm_mapper
+            )
+
+        info = get_mamba_sg_tp_info()
+        if not info.enabled or info.role not in ("gate", "ssm"):
+            raise RuntimeError("Mamba gate/SSM role is not initialized")
+
+        def split_weights() -> Iterable[tuple[str, torch.Tensor]]:
+            for name, weight in weights:
+                if name.endswith((".mixer.in_proj.weight", ".mixer.in_proj.bias")):
+                    expected = 2 * self.config.intermediate_size
+                    if weight.shape[0] != expected:
+                        raise ValueError(
+                            f"Expected {name} to have {expected} projection rows, "
+                            f"got {weight.shape[0]}"
+                        )
+                    if info.role == "gate":
+                        weight = weight[expected // 2 :]
+                    else:
+                        weight = weight[: expected // 2]
+                yield name, weight
+
+        skip_substrs = []
+        if info.role == "gate":
+            skip_substrs = [
+                ".mixer.A",
+                ".mixer.D",
+                ".mixer.conv1d.",
+                ".mixer.x_proj.",
+                ".mixer.dt_proj.",
+                ".mixer.dt_layernorm.",
+                ".mixer.b_layernorm.",
+                ".mixer.c_layernorm.",
+            ]
+            if self.vllm_config.parallel_config.tensor_parallel_size_ssm:
+                skip_substrs.append(".mixer.out_proj.")
+        loader = AutoWeightsLoader(self, skip_substrs=skip_substrs)
+        return loader.load_weights(split_weights(), mapper=self.hf_to_vllm_mapper)

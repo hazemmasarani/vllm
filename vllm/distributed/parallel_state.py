@@ -33,7 +33,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import timedelta
 from multiprocessing import shared_memory
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol
 from unittest.mock import patch
 
 import torch
@@ -1363,6 +1363,46 @@ def _replace_active_groups(
 
 
 _TP: GroupCoordinator | None = None
+_MAMBA_SG_TP_SIZES: tuple[int, int] | None = None
+_MAMBA_BRANCH_TP: GroupCoordinator | None = None
+
+
+class MambaSGTPInfo(NamedTuple):
+    """Logical Mamba split; rank is within the split, not node-local."""
+
+    enabled: bool
+    role: Literal["gate", "ssm"] | None
+    rank: int | None
+    size: int | None
+
+
+def _mamba_sg_tp_sizes(parallel_config) -> tuple[int, int] | None:
+    if not parallel_config.enable_mamba_sg_tp:
+        return None
+    gate = parallel_config.tensor_parallel_size_gate
+    ssm = parallel_config.tensor_parallel_size_ssm
+    assert gate is not None and ssm is not None
+    return gate, ssm
+
+
+def get_mamba_sg_tp_info() -> MambaSGTPInfo:
+    """Return the calling TP rank's logical Mamba split assignment."""
+    tp_rank = get_tp_group().rank_in_group
+    if _MAMBA_SG_TP_SIZES is None:
+        return MambaSGTPInfo(False, None, None, None)
+    gate, ssm = _MAMBA_SG_TP_SIZES
+    if tp_rank < gate:
+        return MambaSGTPInfo(True, "gate", tp_rank, gate)
+    return MambaSGTPInfo(True, "ssm", tp_rank - gate, ssm)
+
+
+def get_mamba_branch_tp_group() -> GroupCoordinator:
+    """Return the TP group for the calling worker's Mamba branch."""
+    assert _MAMBA_SG_TP_SIZES is not None, "Mamba TP split is not initialized"
+    if _MAMBA_SG_TP_SIZES[1] == 0:
+        return get_tp_group()
+    assert _MAMBA_BRANCH_TP is not None, "Mamba branch TP group is not initialized"
+    return _MAMBA_BRANCH_TP
 
 
 def get_tp_group() -> GroupCoordinator:
@@ -1817,6 +1857,22 @@ def initialize_model_parallel(
         use_message_queue_broadcaster=True,
         group_name="tp",
     )
+    global _MAMBA_SG_TP_SIZES, _MAMBA_BRANCH_TP
+    _MAMBA_SG_TP_SIZES = _mamba_sg_tp_sizes(parallel_config)
+    if _MAMBA_SG_TP_SIZES is not None:
+        gate_size, ssm_size = _MAMBA_SG_TP_SIZES
+        if ssm_size:
+            _MAMBA_BRANCH_TP = init_model_parallel_group(
+                [
+                    branch
+                    for ranks in group_ranks
+                    for branch in (ranks[:gate_size], ranks[gate_size:])
+                ],
+                get_world_group().local_rank,
+                backend,
+                group_name="mamba_branch_tp",
+                use_device_communicator=False,
+            )
 
     # Build the DCP model-parallel groups.
     global _DCP
@@ -1988,6 +2044,12 @@ def ensure_model_parallel_initialized(
         )
         return
 
+    from vllm.config import get_current_vllm_config
+
+    requested_sizes = _mamba_sg_tp_sizes(get_current_vllm_config().parallel_config)
+    if requested_sizes != _MAMBA_SG_TP_SIZES:
+        raise ValueError("Mamba gate/SSM configuration differs from initialized state")
+
     assert get_tensor_model_parallel_world_size() == tensor_model_parallel_size, (
         "tensor parallel group already initialized, but of unexpected size. "
         f"got: {get_tensor_model_parallel_world_size()=} vs. "
@@ -2041,9 +2103,41 @@ def get_tensor_model_parallel_world_size() -> int:
     return get_tp_group().world_size
 
 
+def get_mamba_gate_tensor_model_parallel_world_size() -> int:
+    """Return the configured tensor parallel size for the Mamba gate path."""
+    get_tp_group()
+    assert _MAMBA_SG_TP_SIZES is not None, "Mamba gate/SSM split is not initialized"
+    return _MAMBA_SG_TP_SIZES[0]
+
+
+def get_mamba_ssm_tensor_model_parallel_world_size() -> int:
+    """Return the configured tensor parallel size for the Mamba SSM path."""
+    get_tp_group()
+    assert _MAMBA_SG_TP_SIZES is not None, "Mamba gate/SSM split is not initialized"
+    return _MAMBA_SG_TP_SIZES[1]
+
+
 def get_tensor_model_parallel_rank() -> int:
     """Return my rank for the tensor model parallel group."""
     return get_tp_group().rank_in_group
+
+
+def get_mamba_gate_tensor_model_parallel_rank() -> int:
+    """Return my tensor parallel rank within the Mamba gate path."""
+    info = get_mamba_sg_tp_info()
+    assert info.enabled, "Mamba gate/SSM split is not initialized"
+    assert info.role == "gate", "Current rank does not belong to the Mamba gate path"
+    assert info.rank is not None
+    return info.rank
+
+
+def get_mamba_ssm_tensor_model_parallel_rank() -> int:
+    """Return my tensor parallel rank within the Mamba SSM path."""
+    info = get_mamba_sg_tp_info()
+    assert info.enabled, "Mamba gate/SSM split is not initialized"
+    assert info.role == "ssm", "Current rank does not belong to the Mamba SSM path"
+    assert info.rank is not None
+    return info.rank
 
 
 def get_node_count() -> int:
@@ -2055,6 +2149,12 @@ def get_node_count() -> int:
 def destroy_model_parallel():
     """Set the groups to none and destroy them."""
     global _TP
+    global _MAMBA_SG_TP_SIZES, _MAMBA_BRANCH_TP
+
+    if _MAMBA_BRANCH_TP is not None:
+        _MAMBA_BRANCH_TP.destroy()
+        _MAMBA_BRANCH_TP = None
+    _MAMBA_SG_TP_SIZES = None
 
     if _TP:
         _TP.destroy()

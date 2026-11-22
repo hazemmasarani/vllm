@@ -11,7 +11,11 @@ import torch
 import vllm.envs as envs
 from vllm.config.cache import MambaDType
 from vllm.config.model import ModelDType
-from vllm.distributed import divide
+from vllm.distributed import (
+    divide,
+    get_mamba_gate_tensor_model_parallel_world_size,
+    get_tp_group,
+)
 from vllm.logger import init_logger
 from vllm.utils.torch_utils import (
     STR_DTYPE_TO_TORCH_DTYPE,
@@ -21,6 +25,40 @@ from vllm.utils.torch_utils import (
 logger = init_logger(__name__)
 
 ConvStateLayoutType = Literal["SD", "DS"]
+MAMBA_SPLIT_COMMUNICATION_KEY = "mamba_split_communication"
+
+
+def mamba_split_all_reduce_product(
+    local: torch.Tensor,
+    workspace: torch.Tensor,
+    channel_offset: int,
+    output_dtype: torch.dtype | None = None,
+) -> torch.Tensor | None:
+    """Reduce one channel shard and optionally return its gated product."""
+    width, num_tokens = local.shape
+    packed = workspace[:num_tokens]
+    packed.zero_()
+    shard = packed.narrow(-1, channel_offset, width)
+    value = local.T.float()
+    # Unowned channels contribute zero. Owned zeros contribute -inf to
+    # the log field. Each channel has one gate and one SSM contribution.
+    torch.log(value.abs(), out=shard[:, 0])
+    shard[:, 1].copy_(value.signbit())
+    torch.distributed.all_reduce(packed, group=get_tp_group().device_group)
+    if output_dtype is None:
+        return None
+
+    log_magnitude, negative_count = shard.unbind(dim=1)
+    magnitude = log_magnitude.exp()
+    return torch.where(negative_count == 1, -magnitude, magnitude).to(output_dtype).T
+
+
+def broadcast_mamba_split_output(output: torch.Tensor) -> None:
+    """Copy the SSM leader's projected hidden states to every TP worker."""
+    assert output.is_contiguous()
+    get_tp_group().broadcast(
+        output, src=get_mamba_gate_tensor_model_parallel_world_size()
+    )
 
 
 @functools.lru_cache

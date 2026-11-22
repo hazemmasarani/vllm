@@ -121,6 +121,12 @@ class ParallelConfig:
     """Number of pipeline parallel groups."""
     tensor_parallel_size: int = Field(default=1, ge=1)
     """Number of tensor parallel groups."""
+    enable_mamba_sg_tp: bool = False
+    """Enable the Mamba gate and SSM tensor-parallel split configuration."""
+    tensor_parallel_size_gate: int | None = None
+    """Tensor-parallel size reserved for the Mamba gate."""
+    tensor_parallel_size_ssm: int | None = None
+    """Tensor-parallel size reserved for the Mamba SSM."""
     prefill_context_parallel_size: int = Field(default=1, ge=1)
     """Number of prefill context parallel groups."""
     data_parallel_size: int = Field(default=1, ge=1)
@@ -439,6 +445,27 @@ class ParallelConfig:
 
     @model_validator(mode="after")
     def _validate_parallel_config(self) -> Self:
+        gate = self.tensor_parallel_size_gate
+        ssm = self.tensor_parallel_size_ssm
+        if not self.enable_mamba_sg_tp:
+            if gate is not None or ssm is not None:
+                raise ValueError("Mamba gate and SSM sizes require enable_mamba_sg_tp")
+        else:
+            if gate is None or ssm is None:
+                raise ValueError(
+                    "Both tensor_parallel_size_gate and tensor_parallel_size_ssm "
+                    "are required when enable_mamba_sg_tp is enabled"
+                )
+            if gate < 1 or ssm < 0 or (ssm == 0 and gate != 1):
+                raise ValueError(
+                    "Mamba split requires positive gate and SSM sizes, "
+                    "or gate=1 and SSM=0 for the gate-only experiment"
+                )
+            if self.tensor_parallel_size != gate + ssm:
+                raise ValueError(
+                    "tensor_parallel_size must equal the sum of "
+                    "tensor_parallel_size_gate and tensor_parallel_size_ssm"
+                )
         if self._api_process_rank >= self._api_process_count:
             raise ValueError(
                 "Invalid value of `_api_process_rank`. "
