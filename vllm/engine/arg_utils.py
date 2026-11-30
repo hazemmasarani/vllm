@@ -471,6 +471,9 @@ class EngineArgs:
     numa_bind_cpus: list[str] | None = ParallelConfig.numa_bind_cpus
     device_ids: list[int | str] | None = None
     tensor_parallel_size: int = ParallelConfig.tensor_parallel_size
+    enable_sg_parallel: bool = ParallelConfig.enable_sg_parallel
+    tensor_parallel_ssm_size: int | None = ParallelConfig.tensor_parallel_ssm_size
+    tensor_parallel_gate_size: int | None = ParallelConfig.tensor_parallel_gate_size
     prefill_context_parallel_size: int = ParallelConfig.prefill_context_parallel_size
     decode_context_parallel_size: int = ParallelConfig.decode_context_parallel_size
     dcp_comm_backend: DCPCommBackend = ParallelConfig.dcp_comm_backend
@@ -1010,6 +1013,16 @@ class EngineArgs:
         )
         parallel_group.add_argument(
             "--tensor-parallel-size", "-tp", **parallel_kwargs["tensor_parallel_size"]
+        )
+        parallel_group.add_argument(
+            "--enable-sg-parallel", **parallel_kwargs["enable_sg_parallel"]
+        )
+        parallel_group.add_argument(
+            "--tensor-parallel-ssm-size", **parallel_kwargs["tensor_parallel_ssm_size"]
+        )
+        parallel_group.add_argument(
+            "--tensor-parallel-gate-size",
+            **parallel_kwargs["tensor_parallel_gate_size"],
         )
         parallel_group.add_argument(
             "--decode-context-parallel-size",
@@ -2094,6 +2107,9 @@ class EngineArgs:
         parallel_config = ParallelConfig(
             pipeline_parallel_size=self.pipeline_parallel_size,
             tensor_parallel_size=self.tensor_parallel_size,
+            enable_sg_parallel=self.enable_sg_parallel,
+            tensor_parallel_ssm_size=self.tensor_parallel_ssm_size,
+            tensor_parallel_gate_size=self.tensor_parallel_gate_size,
             prefill_context_parallel_size=self.prefill_context_parallel_size,
             data_parallel_size=self.data_parallel_size,
             data_parallel_rank=self.data_parallel_rank or 0,

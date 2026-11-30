@@ -1370,6 +1370,14 @@ def get_tp_group() -> GroupCoordinator:
     return _TP
 
 
+_MAMBA_BRANCH: GroupCoordinator | None = None
+
+
+def get_mamba_branch_group() -> GroupCoordinator:
+    assert _MAMBA_BRANCH is not None, "Mamba branch group is not initialized"
+    return _MAMBA_BRANCH
+
+
 _DCP: GroupCoordinator | None = None
 
 
@@ -1818,6 +1826,20 @@ def initialize_model_parallel(
         group_name="tp",
     )
 
+    if parallel_config.enable_sg_parallel and tensor_model_parallel_size > 2:
+        gate_size = parallel_config.tensor_parallel_gate_size
+        assert gate_size is not None
+        ssm_groups = [ranks[gate_size:] for ranks in group_ranks]
+        gate_groups = [ranks[:gate_size] for ranks in group_ranks]
+        global _MAMBA_BRANCH
+        _MAMBA_BRANCH = init_model_parallel_group(
+            ssm_groups + gate_groups,
+            get_world_group().local_rank,
+            backend,
+            group_name="mamba_branch",
+            use_device_communicator=False,
+        )
+
     # Build the DCP model-parallel groups.
     global _DCP
     assert _DCP is None, "decode context model parallel group is already initialized"
@@ -2046,6 +2068,46 @@ def get_tensor_model_parallel_rank() -> int:
     return get_tp_group().rank_in_group
 
 
+def get_tensor_model_parallel_gate_size() -> int:
+    """Return the Mamba gate TP size from the active vLLM config."""
+    from vllm.config import get_current_vllm_config
+
+    parallel_config = get_current_vllm_config().parallel_config
+    gate_size = parallel_config.tensor_parallel_gate_size
+    if not parallel_config.enable_sg_parallel or gate_size is None:
+        raise RuntimeError("Mamba SSM-gate parallelism requires --enable-sg-parallel.")
+    return gate_size
+
+
+def get_tensor_model_parallel_ssm_size() -> int:
+    """Return the Mamba SSM TP size from the active vLLM config."""
+    from vllm.config import get_current_vllm_config
+
+    parallel_config = get_current_vllm_config().parallel_config
+    ssm_size = parallel_config.tensor_parallel_ssm_size
+    if not parallel_config.enable_sg_parallel or ssm_size is None:
+        raise RuntimeError("Mamba SSM-gate parallelism requires --enable-sg-parallel.")
+    return ssm_size
+
+
+def get_tensor_model_parallel_gate_rank() -> int:
+    """Return the current worker's rank within the Mamba gate."""
+    gate_size = get_tensor_model_parallel_gate_size()
+    tp_rank = get_tensor_model_parallel_rank()
+    if tp_rank >= gate_size:
+        raise RuntimeError(f"Tensor-parallel rank {tp_rank} is outside the Mamba gate.")
+    return tp_rank
+
+
+def get_tensor_model_parallel_ssm_rank() -> int:
+    """Return the current worker's rank within the Mamba SSM."""
+    gate_size = get_tensor_model_parallel_gate_size()
+    tp_rank = get_tensor_model_parallel_rank()
+    if tp_rank < gate_size:
+        raise RuntimeError(f"Tensor-parallel rank {tp_rank} is outside the Mamba SSM.")
+    return tp_rank - gate_size
+
+
 def get_node_count() -> int:
     """Return the total number of nodes in the distributed environment."""
     assert _NODE_COUNT is not None, "distributed environment is not initialized"
@@ -2054,6 +2116,11 @@ def get_node_count() -> int:
 
 def destroy_model_parallel():
     """Set the groups to none and destroy them."""
+    global _MAMBA_BRANCH
+    if _MAMBA_BRANCH is not None:
+        _MAMBA_BRANCH.destroy()
+    _MAMBA_BRANCH = None
+
     global _TP
 
     if _TP:

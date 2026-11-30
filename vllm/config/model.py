@@ -1219,6 +1219,35 @@ class ModelConfig:
         self,
         parallel_config: ParallelConfig,
     ) -> None:
+        if parallel_config.enable_sg_parallel:
+            architecture = self.architectures[0]
+            if (
+                architecture
+                not in (
+                    "MambaForCausalLM",
+                    "FalconMambaForCausalLM",
+                    "JambaForCausalLM",
+                )
+                or self.model_impl == "transformers"
+            ):
+                raise ValueError(
+                    "Mamba SSM-gate parallelism requires a native Mamba-1 or "
+                    "Jamba causal language model."
+                )
+            intermediate_size = (
+                self.hf_config.mamba_expand * self.hf_config.hidden_size
+                if architecture == "JambaForCausalLM"
+                else self.hf_config.intermediate_size
+            )
+            gate_size = parallel_config.tensor_parallel_gate_size
+            ssm_size = parallel_config.tensor_parallel_ssm_size
+            assert gate_size is not None and ssm_size is not None
+            if intermediate_size % gate_size or intermediate_size % ssm_size:
+                raise ValueError(
+                    "Mamba's intermediate size must be divisible by both "
+                    "the SSM and gate tensor-parallel sizes."
+                )
+
         total_num_attention_heads = self.model_arch_config.total_num_attention_heads
         tensor_parallel_size = parallel_config.tensor_parallel_size
         if total_num_attention_heads % tensor_parallel_size != 0:

@@ -8,10 +8,6 @@ from torch import nn
 from torch.nn.parameter import Parameter
 
 from vllm.config import CacheConfig, ModelConfig, get_current_vllm_config
-from vllm.distributed.parallel_state import (
-    get_tensor_model_parallel_rank,
-    get_tensor_model_parallel_world_size,
-)
 from vllm.forward_context import ForwardContext, get_forward_context
 from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -21,6 +17,10 @@ from vllm.model_executor.layers.linear import (
     RowParallelLinear,
 )
 from vllm.model_executor.layers.mamba.abstract import MambaBase
+from vllm.model_executor.layers.mamba.mamba_sg import (
+    MambaSGExchange,
+    MambaSGInputProjection,
+)
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateDtypeCalculator,
     MambaStateShapeCalculator,
@@ -78,6 +78,8 @@ class MambaMixer(MambaBase, PluggableLayer):
         model_config: ModelConfig | None = None,
         cache_config: CacheConfig | None = None,
         prefix: str = "",
+        *,
+        sg_exchange: MambaSGExchange | None = None,
     ):
         super().__init__()
         self.time_step_rank = time_step_rank
@@ -87,12 +89,17 @@ class MambaMixer(MambaBase, PluggableLayer):
         self.is_lora_enabled = is_lora_enabled
         self.conv_kernel_size = conv_kernel_size
         self.intermediate_size = intermediate_size
+        self.sg_exchange = sg_exchange
+        tp_size = sg_exchange.tp_size if sg_exchange is not None else None
+        tp_rank = sg_exchange.tp_rank if sg_exchange is not None else None
 
         self.conv1d = ColumnParallelLinear(
             input_size=conv_kernel_size,
             output_size=intermediate_size,
             bias=use_conv_bias,
             prefix=f"{prefix}.conv1d",
+            tp_size=tp_size,
+            tp_rank=tp_rank,
         )
         # unsqueeze to fit conv1d weights shape into the linear weights shape.
         # Can't do this in `weight_loader` since it already exists in
@@ -100,12 +107,23 @@ class MambaMixer(MambaBase, PluggableLayer):
         # doesn't allow to override it
         self.conv1d.weight.data = self.conv1d.weight.data.unsqueeze(1)
 
-        self.in_proj = MergedColumnParallelLinear(
-            hidden_size,
-            [intermediate_size] * 2,
-            bias=use_bias,
-            prefix=f"{prefix}.in_proj",
-        )
+        if sg_exchange is None:
+            self.in_proj = MergedColumnParallelLinear(
+                hidden_size,
+                [intermediate_size] * 2,
+                bias=use_bias,
+                prefix=f"{prefix}.in_proj",
+            )
+        else:
+            self.in_proj = MambaSGInputProjection(
+                hidden_size,
+                intermediate_size,
+                is_gate=False,
+                bias=use_bias,
+                prefix=f"{prefix}.in_proj",
+                tp_size=tp_size,
+                tp_rank=tp_rank,
+            )
 
         # selective projection used to make dt, B and C input dependent
         self.x_proj = RowParallelLinear(
@@ -113,6 +131,9 @@ class MambaMixer(MambaBase, PluggableLayer):
             time_step_rank + ssm_state_size * 2,
             bias=False,
             prefix=f"{prefix}.x_proj",
+            reduce_results=sg_exchange is None,
+            tp_size=tp_size,
+            tp_rank=tp_rank,
         )
         # time step projection (discretization) -
         # In the forward we need to apply dt_proj without the bias,
@@ -123,40 +144,44 @@ class MambaMixer(MambaBase, PluggableLayer):
             bias=True,
             skip_bias_add=True,
             prefix=f"{prefix}.dt_proj",
+            tp_size=tp_size,
+            tp_rank=tp_rank,
         )
 
         def weight_loader(param: Parameter, loaded_weight: torch.Tensor):
-            tp_rank = get_tensor_model_parallel_rank()
-            tp_size = get_tensor_model_parallel_world_size()
+            width = param.shape[0]
             param.data.copy_(
-                loaded_weight.data.split(loaded_weight.shape[0] // tp_size, dim=0)[
-                    tp_rank
-                ]
+                loaded_weight.narrow(0, self.conv1d.tp_rank * width, width)
             )
 
         def A_weight_loader(param: Parameter, loaded_weight: torch.Tensor):
             weight_loader(param, -torch.exp(loaded_weight.float()))
 
-        tp_size = get_tensor_model_parallel_world_size()
+        local_width = self.conv1d.output_size_per_partition
         self.A = nn.Parameter(
             torch.empty(
-                intermediate_size // tp_size,
+                local_width,
                 ssm_state_size,
                 dtype=torch.float32,
             )
         )
-        self.D = nn.Parameter(torch.ones(intermediate_size // tp_size))
+        self.D = nn.Parameter(torch.ones(local_width))
 
         set_weight_attrs(self.D, {"weight_loader": weight_loader})
         set_weight_attrs(self.A, {"weight_loader": A_weight_loader})
 
-        self.out_proj = RowParallelLinear(
-            intermediate_size,
-            hidden_size,
-            bias=use_bias,
-            input_is_parallel=True,
-            prefix=f"{prefix}.out_proj",
-        )
+        if sg_exchange is None:
+            self.out_proj = RowParallelLinear(
+                intermediate_size,
+                hidden_size,
+                bias=use_bias,
+                input_is_parallel=True,
+                prefix=f"{prefix}.out_proj",
+            )
+        else:
+            self.out_proj = sg_exchange.make_out_proj(
+                hidden_size, bias=use_bias, prefix=f"{prefix}.out_proj"
+            )
 
         self.dt_layernorm = (
             RMSNorm(
@@ -208,6 +233,8 @@ class MambaMixer(MambaBase, PluggableLayer):
         if self.is_lora_enabled or current_platform.is_rocm():
             x = x.contiguous()
         ssm_params = self.x_proj(x)[0]
+        if self.sg_exchange is not None:
+            self.sg_exchange.reduce(ssm_params)
         time_step, B, C = torch.split(
             ssm_params,
             [self.time_step_rank, self.ssm_state_size, self.ssm_state_size],
@@ -284,9 +311,12 @@ class MambaMixer(MambaBase, PluggableLayer):
             cu_chunk_seqlen_p = attn_metadata.cu_chunk_seqlen_p
             last_chunk_indices_p = attn_metadata.last_chunk_indices_p
 
-        # 1. Gated MLP's linear projection
+        # 1. Input projection
         projected_states = self.in_proj(hidden_states)[0].transpose(-2, -1)
-        hidden_states_BC, gate = projected_states.chunk(2, dim=-2)
+        if self.sg_exchange is None:
+            hidden_states_BC, gate = projected_states.chunk(2, dim=-2)
+        else:
+            hidden_states_BC, gate = projected_states, None
 
         conv_weights = self.conv1d.weight.view(
             self.conv1d.weight.size(0), self.conv1d.weight.size(2)
@@ -294,6 +324,11 @@ class MambaMixer(MambaBase, PluggableLayer):
 
         if attn_metadata is None:
             # V1 profile run
+            if self.sg_exchange is not None:
+                self.sg_exchange.project(
+                    hidden_states_BC, output, self.out_proj, hidden_states.shape[0]
+                )
+                return
             hidden_states_BC = hidden_states_BC.contiguous()
             return self.out_proj(hidden_states_BC.transpose(-2, -1))[0]
 
@@ -437,7 +472,7 @@ class MambaMixer(MambaBase, PluggableLayer):
                 C_d,
                 self.D,
                 time_proj_bias,
-                z=gate_d.transpose(0, 1),
+                z=gate_d.transpose(0, 1) if gate_d is not None else None,
                 dt_softplus=True,
                 state_batch_indices=state_indices_tensor_d_input,
                 dst_state_batch_indices=state_indices_tensor_d_output,
@@ -447,11 +482,19 @@ class MambaMixer(MambaBase, PluggableLayer):
 
             ssm_outputs.insert(0, scan_outputs_d)
 
-        scan_outputs_combined = (
-            ssm_outputs[0] if len(ssm_outputs) == 1 else torch.cat(ssm_outputs, dim=-1)
-        )
+        if len(ssm_outputs) == 1:
+            scan_outputs_combined = ssm_outputs[0]
+        elif ssm_outputs:
+            scan_outputs_combined = torch.cat(ssm_outputs, dim=-1)
+        else:
+            scan_outputs_combined = hidden_states_BC[:, :0]
 
         # 5. Final output projection
+        if self.sg_exchange is not None:
+            self.sg_exchange.project(
+                scan_outputs_combined, output, self.out_proj, num_actual_tokens
+            )
+            return
         if self.is_lora_enabled:  # Lora kernel requires contiguous tensor.
             scan_outputs_combined = scan_outputs_combined.transpose(-2, -1).contiguous()
             out = self.out_proj(scan_outputs_combined)[0]
@@ -471,7 +514,7 @@ class MambaMixer(MambaBase, PluggableLayer):
 
     def get_state_shape(self) -> tuple[tuple[int, ...], tuple[int, ...]]:
         return MambaStateShapeCalculator.mamba1_state_shape(
-            tp_world_size=get_tensor_model_parallel_world_size(),
+            tp_world_size=self.conv1d.tp_size,
             intermediate_size=self.intermediate_size,
             state_size=self.ssm_state_size,
             conv_kernel=self.conv_kernel_size,
@@ -490,13 +533,13 @@ class MambaMixer(MambaBase, PluggableLayer):
 class PrefillDecodeSplit(NamedTuple):
     hidden_states_BC_p: torch.Tensor
     hidden_states_BC_d: torch.Tensor
-    gate_p: torch.Tensor
-    gate_d: torch.Tensor
+    gate_p: torch.Tensor | None
+    gate_d: torch.Tensor | None
 
 
 def split_batch_to_prefill_and_decode(
     hidden_states_BC: torch.Tensor,
-    gate: torch.Tensor,
+    gate: torch.Tensor | None,
     num_prefill_tokens: int,
     num_decode_tokens: int,
 ) -> PrefillDecodeSplit:
@@ -508,9 +551,14 @@ def split_batch_to_prefill_and_decode(
         [num_decode_tokens, num_prefill_tokens],
         dim=-1,
     )
-    gate_d, gate_p = torch.split(
-        gate[..., :num_actual_tokens], [num_decode_tokens, num_prefill_tokens], dim=-1
-    )
+    if gate is None:
+        gate_d = gate_p = None
+    else:
+        gate_d, gate_p = torch.split(
+            gate[..., :num_actual_tokens],
+            [num_decode_tokens, num_prefill_tokens],
+            dim=-1,
+        )
 
     return PrefillDecodeSplit(
         hidden_states_BC_p=hidden_states_BC_p,

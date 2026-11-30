@@ -1858,17 +1858,71 @@ def test_get_kv_cache_config_one_worker():
     )
 
 
+@pytest.mark.parametrize("gate_rank", [0, 1])
+@pytest.mark.parametrize("num_blocks_override", [None, 8])
+def test_get_kv_cache_configs_with_cacheless_mamba_gate(gate_rank, num_blocks_override):
+    vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=16))
+    vllm_config.cache_config.num_gpu_blocks_override = num_blocks_override
+    spec = new_mamba_spec(num_speculative_blocks=0)
+    layer_name = "backbone.layers.0.mixer"
+    ssm_rank = 1 - gate_rank
+    worker_specs: list[dict[str, KVCacheSpec]] = [{}, {}]
+    worker_specs[ssm_rank] = {layer_name: spec}
+    available_memory = [0, 0]
+    available_memory[ssm_rank] = 16 * spec.page_size_bytes
+
+    configs = get_kv_cache_configs(vllm_config, worker_specs, available_memory)
+
+    num_blocks = 16 if num_blocks_override is None else num_blocks_override
+    assert configs[gate_rank] == KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[],
+        kv_cache_groups=[KVCacheGroupSpec([], spec)],
+    )
+    assert configs[ssm_rank] == KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=spec.page_size_bytes * num_blocks, shared_by=[layer_name]
+            )
+        ],
+        kv_cache_groups=[KVCacheGroupSpec([layer_name], spec)],
+    )
+    assert generate_scheduler_kv_cache_config(configs) == configs[ssm_rank]
+
+
 def test_get_kv_cache_configs_attention_free():
     kv_cache_specs: dict[str, KVCacheSpec] = {}
     vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=16))
-    kv_cache_configs = get_kv_cache_configs(vllm_config, [kv_cache_specs], [0])
-    assert kv_cache_configs == [
-        KVCacheConfig(
-            num_blocks=1,
-            kv_cache_tensors=[],
-            kv_cache_groups=[],
-        )
-    ]
+    kv_cache_configs = get_kv_cache_configs(
+        vllm_config, [kv_cache_specs, kv_cache_specs], [0, 0]
+    )
+    expected = KVCacheConfig(num_blocks=1, kv_cache_tensors=[], kv_cache_groups=[])
+    assert kv_cache_configs == [expected, expected]
+    assert generate_scheduler_kv_cache_config(kv_cache_configs) == expected
+
+
+def test_scheduler_cache_includes_hybrid_mamba_state_from_ssm_worker():
+    attention_group = KVCacheGroupSpec(["attention"], new_kv_cache_spec())
+    mamba_spec = new_mamba_spec(num_speculative_blocks=0)
+    gate_config = KVCacheConfig(
+        num_blocks=8,
+        kv_cache_tensors=[],
+        kv_cache_groups=[attention_group, KVCacheGroupSpec([], mamba_spec)],
+    )
+    ssm_config = KVCacheConfig(
+        num_blocks=8,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            attention_group,
+            KVCacheGroupSpec(["mamba"], mamba_spec),
+        ],
+    )
+
+    scheduler_config = generate_scheduler_kv_cache_config([gate_config, ssm_config])
+
+    assert scheduler_config.kv_cache_groups == ssm_config.kv_cache_groups
+    assert gate_config.kv_cache_groups[1].layer_names == []
 
 
 def test_generate_uniform_type_kv_cache_specs():

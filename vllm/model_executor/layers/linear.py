@@ -239,7 +239,9 @@ class LinearBase(PluggableLayer):
         quant_config: Quantization configure.
         prefix: Prefix for parameter names.
         return_bias: If true, return bias together with outputs in forward pass.
-        disable_tp: If true, tensor parallelism will be disabled for this layer.
+        disable_tp: If true, default to a single shard at rank zero.
+        tp_size: Override the number of shards used by this layer.
+        tp_rank: Override this layer's rank within those shards.
     """
 
     def __init__(
@@ -254,6 +256,8 @@ class LinearBase(PluggableLayer):
         *,
         return_bias: bool = True,
         disable_tp: bool = False,
+        tp_size: int | None = None,
+        tp_rank: int | None = None,
     ):
         super().__init__()
 
@@ -277,8 +281,12 @@ class LinearBase(PluggableLayer):
             raise ValueError("All linear layers should support quant method.")
         self.return_bias = return_bias
         self.disable_tp = disable_tp
-        self.tp_rank = get_tensor_model_parallel_rank() if not disable_tp else 0
-        self.tp_size = get_tensor_model_parallel_world_size() if not disable_tp else 1
+        if tp_rank is None:
+            tp_rank = get_tensor_model_parallel_rank() if not disable_tp else 0
+        if tp_size is None:
+            tp_size = get_tensor_model_parallel_world_size() if not disable_tp else 1
+        self.tp_rank = tp_rank
+        self.tp_size = tp_size
 
     def update_param_tp_status(self):
         for param in self.parameters():
@@ -415,7 +423,9 @@ class ColumnParallelLinear(LinearBase):
         prefix: The name of the layer in the state dict, including all parents
                         (e.g. model.layers.0.qkv_proj)
         return_bias: If true, return bias together with outputs in forward pass.
-        disable_tp: If true, weights matrix won't be sharded through tp rank.
+        disable_tp: If true, default to a single shard at rank zero.
+        tp_size: Override the number of weight shards.
+        tp_rank: Override this layer's rank within those shards.
     """
 
     # --8<-- [end:column_parallel_linear]
@@ -433,10 +443,16 @@ class ColumnParallelLinear(LinearBase):
         *,
         return_bias: bool = True,
         disable_tp: bool = False,
+        tp_size: int | None = None,
+        tp_rank: int | None = None,
     ):
+        if tp_rank is None:
+            tp_rank = get_tensor_model_parallel_rank() if not disable_tp else 0
+        if tp_size is None:
+            tp_size = get_tensor_model_parallel_world_size() if not disable_tp else 1
         # Divide the weight matrix along the last dimension.
-        self.tp_rank = get_tensor_model_parallel_rank() if not disable_tp else 0
-        self.tp_size = get_tensor_model_parallel_world_size() if not disable_tp else 1
+        self.tp_rank = tp_rank
+        self.tp_size = tp_size
         self.input_size_per_partition = input_size
         self.output_size_per_partition = divide(output_size, self.tp_size)
         self.output_partition_sizes = [self.output_size_per_partition]
@@ -456,6 +472,8 @@ class ColumnParallelLinear(LinearBase):
             prefix,
             return_bias=return_bias,
             disable_tp=disable_tp,
+            tp_size=tp_size,
+            tp_rank=tp_rank,
         )
 
         self._maybe_allow_fp8_block_shape_mismatch()
@@ -599,8 +617,9 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
         prefix: The name of the layer in the state dict, including all parents
                         (e.g. model.layers.0.qkv_proj)
         return_bias: If true, return bias together with outputs in forward pass.
-        disable_tp: If true, all weights matrix won't be sharded, this layer
-                    will be treated as a "Replicated" MergedLinear.
+        disable_tp: If true, default to a single shard at rank zero.
+        tp_size: Override the number of weight shards.
+        tp_rank: Override this layer's rank within those shards.
     """
 
     def __init__(
@@ -616,12 +635,14 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
         *,
         return_bias: bool = True,
         disable_tp: bool = False,
+        tp_size: int | None = None,
+        tp_rank: int | None = None,
     ):
         self.output_sizes = output_sizes
-        self.tp_size = get_tensor_model_parallel_world_size() if not disable_tp else 1
-        self.tp_rank = get_tensor_model_parallel_rank() if not disable_tp else 0
+        if tp_size is None:
+            tp_size = get_tensor_model_parallel_world_size() if not disable_tp else 1
 
-        assert all(output_size % self.tp_size == 0 for output_size in output_sizes)
+        assert all(output_size % tp_size == 0 for output_size in output_sizes)
         super().__init__(
             input_size=input_size,
             output_size=sum(output_sizes),
@@ -633,6 +654,8 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
             prefix=prefix,
             return_bias=return_bias,
             disable_tp=disable_tp,
+            tp_size=tp_size,
+            tp_rank=tp_rank,
         )
 
     def validate_shard_id(self, shard_id: Any) -> TypeIs[int | tuple[int, ...] | None]:
@@ -964,7 +987,9 @@ class QKVParallelLinear(ColumnParallelLinear):
         prefix: The name of the layer in the state dict, including all parents
                         (e.g. model.layers.0.qkv_proj)
         return_bias: If true, return bias together with outputs in forward pass.
-        disable_tp: If true, weights matrix won't be sharded through tp rank.
+        disable_tp: If true, default to a single shard at rank zero.
+        tp_size: Override the number of weight shards.
+        tp_rank: Override this layer's rank within those shards.
     """
 
     def __init__(
@@ -982,6 +1007,8 @@ class QKVParallelLinear(ColumnParallelLinear):
         return_bias: bool = True,
         disable_tp: bool = False,
         v_head_size: int | None = None,
+        tp_size: int | None = None,
+        tp_rank: int | None = None,
     ):
         self.hidden_size = hidden_size
         self.head_size = head_size
@@ -991,7 +1018,8 @@ class QKVParallelLinear(ColumnParallelLinear):
             total_num_kv_heads = total_num_heads
         self.total_num_kv_heads = total_num_kv_heads
         # Divide the weight matrix along the last dimension.
-        tp_size = get_tensor_model_parallel_world_size() if not disable_tp else 1
+        if tp_size is None:
+            tp_size = get_tensor_model_parallel_world_size() if not disable_tp else 1
         self.num_heads = divide(self.total_num_heads, tp_size)
         if tp_size >= self.total_num_kv_heads:
             self.num_kv_heads = 1
@@ -1018,6 +1046,8 @@ class QKVParallelLinear(ColumnParallelLinear):
             prefix=prefix,
             return_bias=return_bias,
             disable_tp=disable_tp,
+            tp_size=tp_size,
+            tp_rank=tp_rank,
         )
 
     def validate_shard_id(self, shard_id: Any) -> TypeIs[str | None]:
@@ -1367,6 +1397,10 @@ class MinimaxM3QKVParallelLinearWithIndexer(QKVParallelLinear):
     *replication* path when ``tp_size > total_num_kv_heads`` (this is what makes
     a TP size greater than the KV-head count work). ``index_k`` is a single
     shared head, replicated to every rank.
+
+    Args:
+        tp_size: Override the number of weight shards.
+        tp_rank: Override this layer's rank within those shards.
     """
 
     def __init__(
@@ -1380,6 +1414,9 @@ class MinimaxM3QKVParallelLinearWithIndexer(QKVParallelLinear):
         bias: bool = False,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        *,
+        tp_size: int | None = None,
+        tp_rank: int | None = None,
     ) -> None:
         # index_q rides the KV-head sharding/replication path, so its head count
         # must match the KV heads.
@@ -1395,7 +1432,8 @@ class MinimaxM3QKVParallelLinearWithIndexer(QKVParallelLinear):
         self.total_num_index_heads = total_num_index_heads
         self.index_head_size = index_head_size
 
-        tp_size = get_tensor_model_parallel_world_size()
+        if tp_size is None:
+            tp_size = get_tensor_model_parallel_world_size()
         self.num_heads = divide(self.total_num_heads, tp_size)
         if tp_size >= self.total_num_kv_heads:
             self.num_kv_heads = 1
@@ -1430,6 +1468,8 @@ class MinimaxM3QKVParallelLinearWithIndexer(QKVParallelLinear):
             gather_output=False,
             quant_config=quant_config,
             prefix=prefix,
+            tp_size=tp_size,
+            tp_rank=tp_rank,
         )
 
     def validate_shard_id(self, shard_id: Any) -> TypeIs[str | None]:
@@ -1564,7 +1604,9 @@ class RowParallelLinear(LinearBase):
         prefix: The name of the layer in the state dict, including all parents
                         (e.g. model.layers.0.down_proj)
         return_bias: If true, return bias together with outputs in forward pass.
-        disable_tp: If true, weights matrix won't be sharded through tp rank.
+        disable_tp: If true, default to a single shard at rank zero.
+        tp_size: Override the number of weight shards.
+        tp_rank: Override this layer's rank within those shards.
     """
 
     # --8<-- [end:row_parallel_linear]
@@ -1583,10 +1625,16 @@ class RowParallelLinear(LinearBase):
         *,
         return_bias: bool = True,
         disable_tp: bool = False,
+        tp_size: int | None = None,
+        tp_rank: int | None = None,
     ):
+        if tp_rank is None:
+            tp_rank = get_tensor_model_parallel_rank() if not disable_tp else 0
+        if tp_size is None:
+            tp_size = get_tensor_model_parallel_world_size() if not disable_tp else 1
         # Divide the weight matrix along the first dimension.
-        self.tp_rank = get_tensor_model_parallel_rank() if not disable_tp else 0
-        self.tp_size = get_tensor_model_parallel_world_size() if not disable_tp else 1
+        self.tp_rank = tp_rank
+        self.tp_size = tp_size
         self.input_size_per_partition = divide(input_size, self.tp_size)
         self.output_size_per_partition = output_size
         self.output_partition_sizes = [output_size]
@@ -1601,6 +1649,8 @@ class RowParallelLinear(LinearBase):
             prefix,
             return_bias=return_bias,
             disable_tp=disable_tp,
+            tp_size=tp_size,
+            tp_rank=tp_rank,
         )
 
         self.input_is_parallel = input_is_parallel

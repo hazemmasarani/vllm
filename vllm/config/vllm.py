@@ -931,6 +931,16 @@ class VllmConfig:
 
             self.parallel_config.is_moe_model = self.model_config.is_moe
 
+        if self.parallel_config.enable_sg_parallel and (
+            self.lora_config is not None
+            or self.speculative_config is not None
+            or self.use_v2_model_runner
+        ):
+            raise ValueError(
+                "Mamba SSM-gate parallelism requires the V1 model runner "
+                "with LoRA and speculative decoding disabled."
+            )
+
         if (
             self.model_config is not None
             and self.model_config.enable_return_routed_experts

@@ -12,7 +12,11 @@ from transformers import JambaConfig
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, ModelConfig, VllmConfig
 from vllm.distributed import get_tensor_model_parallel_world_size
-from vllm.distributed.parallel_state import get_pp_group
+from vllm.distributed.parallel_state import (
+    get_pp_group,
+    get_tensor_model_parallel_gate_size,
+    get_tensor_model_parallel_rank,
+)
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import (
     FusedMoE,
@@ -26,6 +30,8 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.mamba_mixer import MambaMixer
+from vllm.model_executor.layers.mamba.mamba_mixer_gate import MambaMixerGate
+from vllm.model_executor.layers.mamba.mamba_mixer_ssm import MambaMixerSSM
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateCopyFunc,
     MambaStateCopyFuncCalculator,
@@ -125,27 +131,37 @@ class JambaMambaDecoderLayer(nn.Module):
         quant_config: QuantizationConfig | None = None,
         is_lora_enabled: bool | None = False,
         prefix: str = "",
+        mixer_cls: type[MambaMixer | MambaMixerGate] = MambaMixer,
         **kwargs,
     ) -> None:
         super().__init__()
         self.config = config
         self.is_lora_enabled = is_lora_enabled
-        self.mamba = MambaMixer(
-            hidden_size=config.hidden_size,
-            ssm_state_size=config.mamba_d_state,
-            conv_kernel_size=config.mamba_d_conv,
-            intermediate_size=config.mamba_expand * config.hidden_size,
-            time_step_rank=config.mamba_dt_rank,
-            use_conv_bias=config.mamba_conv_bias,
-            use_bias=config.mamba_proj_bias,
-            use_rms_norm=True,
-            rms_norm_eps=config.rms_norm_eps,
-            activation=config.hidden_act,
-            is_lora_enabled=self.is_lora_enabled,
-            model_config=model_config,
-            cache_config=cache_config,
-            prefix=f"{prefix}.mixer",
-        )
+        intermediate_size = config.mamba_expand * config.hidden_size
+        if mixer_cls is MambaMixerGate:
+            self.mamba = MambaMixerGate(
+                hidden_size=config.hidden_size,
+                intermediate_size=intermediate_size,
+                use_bias=config.mamba_proj_bias,
+                prefix=f"{prefix}.mixer",
+            )
+        else:
+            self.mamba = mixer_cls(
+                hidden_size=config.hidden_size,
+                ssm_state_size=config.mamba_d_state,
+                conv_kernel_size=config.mamba_d_conv,
+                intermediate_size=intermediate_size,
+                time_step_rank=config.mamba_dt_rank,
+                use_conv_bias=config.mamba_conv_bias,
+                use_bias=config.mamba_proj_bias,
+                use_rms_norm=True,
+                rms_norm_eps=config.rms_norm_eps,
+                activation=config.hidden_act,
+                is_lora_enabled=self.is_lora_enabled,
+                model_config=model_config,
+                cache_config=cache_config,
+                prefix=f"{prefix}.mixer",
+            )
 
         num_experts = config.layers_num_experts[layer_idx]
         if num_experts > 1:
@@ -321,7 +337,15 @@ class JambaModel(nn.Module):
             config.hidden_size,
         )
 
-        extra_kwargs = {"is_lora_enabled": bool(vllm_config.lora_config)}
+        is_lora_enabled = bool(vllm_config.lora_config)
+        mixer_cls: type[MambaMixer | MambaMixerGate] = MambaMixer
+        if vllm_config.parallel_config.enable_sg_parallel:
+            mixer_cls = (
+                MambaMixerGate
+                if get_tensor_model_parallel_rank()
+                < get_tensor_model_parallel_gate_size()
+                else MambaMixerSSM
+            )
 
         def get_layer(prefix: str):
             layer_idx = int(prefix.rsplit(".", 1)[1])
@@ -333,7 +357,8 @@ class JambaModel(nn.Module):
                 cache_config,
                 quant_config=quant_config,
                 prefix=prefix,
-                **extra_kwargs,
+                is_lora_enabled=is_lora_enabled,
+                mixer_cls=mixer_cls,
             )
 
         self.start_layer, self.end_layer, self.layers = make_layers(
@@ -400,10 +425,22 @@ class JambaModel(nn.Module):
         ]
 
         params_dict = dict(self.named_parameters())
+        gate_mixers = {
+            f"layers.{idx}.mamba"
+            for idx, layer in enumerate(self.layers)
+            if isinstance(getattr(layer, "mamba", None), MambaMixerGate)
+        }
         loaded_params: set[str] = set()
         expert_params_mapping = self.get_expert_mapping()
         for name, loaded_weight in weights:
             if "rotary_emb.inv_freq" in name:
+                continue
+            mixer_name, separator, mixer_param = name.partition(".mamba.")
+            if (
+                separator
+                and f"{mixer_name}.mamba" in gate_mixers
+                and not mixer_param.startswith(("in_proj.", "out_proj."))
+            ):
                 continue
             for param_name, weight_name, shard_id in stacked_params_mapping:
                 if weight_name not in name:
@@ -556,7 +593,8 @@ class JambaForCausalLM(
         hidden_size = hf_config.hidden_size
 
         return MambaStateShapeCalculator.mamba1_state_shape(
-            tp_world_size=parallel_config.tensor_parallel_size,
+            tp_world_size=parallel_config.tensor_parallel_ssm_size
+            or parallel_config.tensor_parallel_size,
             intermediate_size=hf_config.mamba_expand * hidden_size,
             state_size=hf_config.mamba_d_state,
             conv_kernel=hf_config.mamba_d_conv,

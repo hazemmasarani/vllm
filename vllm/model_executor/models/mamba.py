@@ -11,10 +11,17 @@ from transformers import MambaConfig
 
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, ModelConfig, VllmConfig
-from vllm.distributed.parallel_state import get_pp_group
+from vllm.distributed.parallel_state import (
+    get_pp_group,
+    get_tensor_model_parallel_gate_size,
+    get_tensor_model_parallel_rank,
+)
+from vllm.logger import init_logger
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.mamba_mixer import MambaMixer
+from vllm.model_executor.layers.mamba.mamba_mixer_gate import MambaMixerGate
+from vllm.model_executor.layers.mamba.mamba_mixer_ssm import MambaMixerSSM
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateCopyFunc,
     MambaStateCopyFuncCalculator,
@@ -42,6 +49,8 @@ from .utils import (
     maybe_prefix,
 )
 
+logger = init_logger(__name__)
+
 KVCache = tuple[torch.Tensor, torch.Tensor]
 
 
@@ -54,29 +63,39 @@ class MambaDecoderLayer(nn.Module):
         quant_config: QuantizationConfig | None = None,
         is_lora_enabled: bool | None = False,
         prefix: str = "",
+        *,
+        mixer_cls: type[MambaMixer | MambaMixerGate | MambaMixerSSM] = MambaMixer,
     ) -> None:
         super().__init__()
         self.config = config
         self.is_falcon_mamba = config.model_type == "falcon_mamba"
         self.is_lora_enabled = is_lora_enabled
         mixer_rms_eps = config.mixer_rms_eps if self.is_falcon_mamba else None
-        self.mixer = MambaMixer(
-            hidden_size=config.hidden_size,
-            ssm_state_size=config.state_size,
-            conv_kernel_size=config.conv_kernel,
-            intermediate_size=config.intermediate_size,
-            time_step_rank=config.time_step_rank,
-            use_conv_bias=config.use_conv_bias,
-            use_bias=config.use_bias,
-            use_rms_norm=self.is_falcon_mamba,
-            rms_norm_has_weight=not self.is_falcon_mamba,
-            rms_norm_eps=mixer_rms_eps,
-            activation=config.hidden_act,
-            is_lora_enabled=self.is_lora_enabled,
-            model_config=model_config,
-            cache_config=cache_config,
-            prefix=f"{prefix}.mixer",
-        )
+        if mixer_cls is MambaMixerGate:
+            self.mixer = MambaMixerGate(
+                hidden_size=config.hidden_size,
+                intermediate_size=config.intermediate_size,
+                use_bias=config.use_bias,
+                prefix=f"{prefix}.mixer",
+            )
+        else:
+            self.mixer = mixer_cls(
+                hidden_size=config.hidden_size,
+                ssm_state_size=config.state_size,
+                conv_kernel_size=config.conv_kernel,
+                intermediate_size=config.intermediate_size,
+                time_step_rank=config.time_step_rank,
+                use_conv_bias=config.use_conv_bias,
+                use_bias=config.use_bias,
+                use_rms_norm=self.is_falcon_mamba,
+                rms_norm_has_weight=not self.is_falcon_mamba,
+                rms_norm_eps=mixer_rms_eps,
+                activation=config.hidden_act,
+                is_lora_enabled=self.is_lora_enabled,
+                model_config=model_config,
+                cache_config=cache_config,
+                prefix=f"{prefix}.mixer",
+            )
 
         self.norm = RMSNorm(config.hidden_size, eps=config.layer_norm_epsilon)
 
@@ -109,6 +128,12 @@ class MambaModel(nn.Module):
         lora_config = vllm_config.lora_config
         is_lora_enabled = bool(lora_config)
 
+        mixer_cls: type[MambaMixer | MambaMixerGate | MambaMixerSSM] = MambaMixer
+        if vllm_config.parallel_config.enable_sg_parallel:
+            gate_tp_size = get_tensor_model_parallel_gate_size()
+            tp_rank = get_tensor_model_parallel_rank()
+            mixer_cls = MambaMixerGate if tp_rank < gate_tp_size else MambaMixerSSM
+
         self.config = config
 
         self.vocab_size = config.vocab_size
@@ -127,6 +152,7 @@ class MambaModel(nn.Module):
                 quant_config=quant_config,
                 is_lora_enabled=is_lora_enabled,
                 prefix=prefix,
+                mixer_cls=mixer_cls,
             ),
             prefix=f"{prefix}.layers",
         )
@@ -184,6 +210,14 @@ class MambaForCausalLM(
         self.config = config
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
+        parallel_config = vllm_config.parallel_config
+        if parallel_config.enable_sg_parallel:
+            logger.info_once(
+                "Mamba SSM-gate mixer routing TP=%d, SSM=%s, gate=%s",
+                parallel_config.tensor_parallel_size,
+                parallel_config.tensor_parallel_ssm_size,
+                parallel_config.tensor_parallel_gate_size,
+            )
         self.backbone = MambaModel(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "backbone")
         )
@@ -240,7 +274,8 @@ class MambaForCausalLM(
         hf_config = vllm_config.model_config.hf_config
 
         return MambaStateShapeCalculator.mamba1_state_shape(
-            tp_world_size=parallel_config.tensor_parallel_size,
+            tp_world_size=parallel_config.tensor_parallel_ssm_size
+            or parallel_config.tensor_parallel_size,
             intermediate_size=hf_config.intermediate_size,
             state_size=hf_config.state_size,
             conv_kernel=hf_config.conv_kernel,
@@ -262,4 +297,22 @@ class MambaForCausalLM(
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
-        return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
+        gate_layers = {
+            f"backbone.layers.{index}"
+            for index, layer in enumerate(self.backbone.layers)
+            if isinstance(getattr(layer, "mixer", None), MambaMixerGate)
+        }
+
+        def gate_weights() -> Iterable[tuple[str, torch.Tensor]]:
+            for name, weight in weights:
+                layer_name, _, mixer_param = name.rpartition(".mixer.")
+
+                if layer_name not in gate_layers or mixer_param.startswith(
+                    ("in_proj.", "out_proj.")
+                ):
+                    yield name, weight
+
+        return loader.load_weights(
+            gate_weights() if gate_layers else weights,
+            mapper=self.hf_to_vllm_mapper,
+        )

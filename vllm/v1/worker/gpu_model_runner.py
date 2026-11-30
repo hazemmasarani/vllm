@@ -136,6 +136,10 @@ from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
 from vllm.v1.attention.backends.linear_attn import (
     BailingLinearAttentionMetadataBuilder,
 )
+from vllm.v1.attention.backends.mamba1_attn import (
+    Mamba1AttentionBackend,
+    Mamba1AttentionMetadataBuilder,
+)
 from vllm.v1.attention.backends.mamba2_attn import Mamba2AttentionMetadataBuilder
 from vllm.v1.attention.backends.utils import (
     NULL_BLOCK_ID,
@@ -7030,6 +7034,11 @@ class GPUModelRunner(
         min_cg_support = AttentionCGSupport.ALWAYS
         min_cg_attn_backend = None
 
+        if self.parallel_config.enable_sg_parallel:
+            # Mamba's capture constraints apply even on ranks without its state.
+            min_cg_support = AttentionCGSupport.UNIFORM_BATCH
+            min_cg_attn_backend = Mamba1AttentionBackend.__name__
+
         for attn_backend_set, kv_cache_group in zip(
             attention_backends, kv_cache_groups
         ):
@@ -7087,6 +7096,11 @@ class GPUModelRunner(
             group.get_metadata_builder().reorder_batch_threshold
             for group in self._attn_group_iterator()
         ]
+        if self.parallel_config.enable_sg_parallel:
+            # Gate ranks also need to put decode tokens first for the exchange.
+            reorder_batch_thresholds.append(
+                Mamba1AttentionMetadataBuilder.reorder_batch_threshold
+            )
         # If there are no attention groups (attention-free model) or no backend
         # reports a threshold, leave reordering disabled.
         if len(reorder_batch_thresholds) == 0:

@@ -1358,9 +1358,9 @@ def get_kv_cache_config_from_groups(
     Returns:
         The generated KVCacheConfig
     """
-    if len(kv_cache_groups) == 0:
-        # Attention free models do not have KV cache.
-        # Return num_blocks=1 as BlockPool always needs a null_block.
+    if not any(group.layer_names for group in kv_cache_groups):
+        # Keep group indices aligned with the scheduler on workers without
+        # cache layers. The block count will be shared across workers later.
         return KVCacheConfig(
             num_blocks=1,
             kv_cache_tensors=[],
@@ -1804,10 +1804,24 @@ def generate_scheduler_kv_cache_config(
     assert all(
         [cfg.num_blocks == kv_cache_configs[0].num_blocks for cfg in kv_cache_configs]
     )
-    # All workers have the same kv_cache_config except layer names, so use
-    # an arbitrary one to initialize the scheduler.
-    cfg = copy.deepcopy(kv_cache_configs[0])
-    for group in cfg.kv_cache_groups:
+    worker_config = next(
+        (
+            cfg
+            for cfg in kv_cache_configs
+            if any(group.layer_names for group in cfg.kv_cache_groups)
+        ),
+        kv_cache_configs[0],
+    )
+    cfg = copy.deepcopy(worker_config)
+    for group_index, group in enumerate(cfg.kv_cache_groups):
+        # Worker configs preserve group IDs but carry only their local layers.
+        group.layer_names = list(
+            dict.fromkeys(
+                name
+                for worker_config in kv_cache_configs
+                for name in worker_config.kv_cache_groups[group_index].layer_names
+            )
+        )
         if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs):
             # All layers in the UniformTypeKVCacheSpecs have the same type,
             # so use an arbitrary one to initialize the scheduler.
@@ -2056,8 +2070,8 @@ def get_kv_cache_configs(
     4. Generate the KV cache configs for each worker based on the KV cache
        grouping strategy. (This is reasonable because the layer ratio of
        different PP stages are similar.)
-    5. Change the num_blocks of each worker to the smallest among all workers
-       and shrink tensor sizes proportionally to avoid allocating unused memory.
+    5. Share the smallest block count among workers with cache layers and
+       shrink tensor sizes proportionally to avoid allocating unused memory.
 
     Args:
         vllm_config: The global VllmConfig
@@ -2098,6 +2112,11 @@ def get_kv_cache_configs(
         _project_kv_cache_groups_to_worker(global_kv_cache_groups, worker_spec)
         for worker_spec in kv_cache_specs
     ]
+    # Empty groups preserve indices in the worker config but need no memory.
+    memory_groups_per_worker = [
+        groups if worker_spec else []
+        for groups, worker_spec in zip(projected_groups_per_worker, kv_cache_specs)
+    ]
 
     # If `num_gpu_blocks_override` is set, the cache size that will actually
     # be allocated is decoupled from the profiled `available_memory`:
@@ -2108,7 +2127,7 @@ def get_kv_cache_configs(
     override = vllm_config.cache_config.num_gpu_blocks_override
     if override is not None:
         adjusted_memory: list[int] = []
-        for groups, avail_mem in zip(projected_groups_per_worker, available_memory):
+        for groups, avail_mem in zip(memory_groups_per_worker, available_memory):
             if not groups:
                 adjusted_memory.append(avail_mem)
                 continue
@@ -2122,12 +2141,10 @@ def get_kv_cache_configs(
         available_memory = adjusted_memory
 
     if vllm_config.model_config.original_max_model_len == -1:
-        _auto_fit_max_model_len(
-            vllm_config, projected_groups_per_worker, available_memory
-        )
+        _auto_fit_max_model_len(vllm_config, memory_groups_per_worker, available_memory)
 
     # Check if the available memory is enough per worker.
-    for groups, avail_mem in zip(projected_groups_per_worker, available_memory):
+    for groups, avail_mem in zip(memory_groups_per_worker, available_memory):
         if not groups:
             continue
         _check_enough_kv_cache_memory(
@@ -2150,13 +2167,17 @@ def get_kv_cache_configs(
             )
         )
 
-    # Change the num_blocks of each rank to the smallest among all ranks.
-    # We also need to shrink the tensor size proportionally to avoid
-    # allocating unused memory.
+    # Workers with cache layers determine the shared block count. If the whole
+    # model has no cache layers, BlockPool still needs its null block.
     min_num_blocks = min(
-        kv_cache_config.num_blocks for kv_cache_config in kv_cache_configs
+        (
+            config.num_blocks
+            for config, worker_spec in zip(kv_cache_configs, kv_cache_specs)
+            if worker_spec
+        ),
+        default=1,
     )
-    for kv_cache_config in kv_cache_configs:
+    for kv_cache_config, worker_spec in zip(kv_cache_configs, kv_cache_specs):
         num_blocks_old = kv_cache_config.num_blocks
         kv_cache_config.num_blocks = min_num_blocks
 
@@ -2165,7 +2186,7 @@ def get_kv_cache_configs(
             assert tensor.size % num_blocks_old == 0
             tensor.size = tensor.size // num_blocks_old * min_num_blocks
 
-        if len(kv_cache_config.kv_cache_groups) > 0:
+        if worker_spec:
             max_model_len = vllm_config.model_config.max_model_len
             # GPU KV cache size in tokens = max_concurrency * max_model_len:
             # the total tokens of context the pool can hold at peak
