@@ -1370,12 +1370,12 @@ def get_tp_group() -> GroupCoordinator:
     return _TP
 
 
-_MAMBA_BRANCH: GroupCoordinator | None = None
+_MAMBA_BRANCH_GROUPS: list[GroupCoordinator] = []
 
 
-def get_mamba_branch_group() -> GroupCoordinator:
-    assert _MAMBA_BRANCH is not None, "Mamba branch group is not initialized"
-    return _MAMBA_BRANCH
+def get_mamba_branch_group(rotation: int = 0) -> GroupCoordinator:
+    assert _MAMBA_BRANCH_GROUPS, "Mamba branch groups are not initialized"
+    return _MAMBA_BRANCH_GROUPS[rotation % len(_MAMBA_BRANCH_GROUPS)]
 
 
 _DCP: GroupCoordinator | None = None
@@ -1829,16 +1829,26 @@ def initialize_model_parallel(
     if parallel_config.enable_sg_parallel and tensor_model_parallel_size > 2:
         gate_size = parallel_config.tensor_parallel_gate_size
         assert gate_size is not None
-        ssm_groups = [ranks[gate_size:] for ranks in group_ranks]
-        gate_groups = [ranks[:gate_size] for ranks in group_ranks]
-        global _MAMBA_BRANCH
-        _MAMBA_BRANCH = init_model_parallel_group(
-            ssm_groups + gate_groups,
-            get_world_group().local_rank,
-            backend,
-            group_name="mamba_branch",
-            use_device_communicator=False,
-        )
+        rotations = tensor_model_parallel_size if parallel_config.sg_rotate_roles else 1
+        assert not _MAMBA_BRANCH_GROUPS
+        for rotation in range(rotations):
+            # Sort physical members for the process group. Weight shards use
+            # the logical order starting at the rotation instead.
+            rotated = [ranks[rotation:] + ranks[:rotation] for ranks in group_ranks]
+            branch_groups = [
+                branch
+                for ranks in rotated
+                for branch in (sorted(ranks[:gate_size]), sorted(ranks[gate_size:]))
+            ]
+            _MAMBA_BRANCH_GROUPS.append(
+                init_model_parallel_group(
+                    branch_groups,
+                    get_world_group().local_rank,
+                    backend,
+                    group_name="mamba_branch",
+                    use_device_communicator=False,
+                )
+            )
 
     # Build the DCP model-parallel groups.
     global _DCP
@@ -2090,22 +2100,24 @@ def get_tensor_model_parallel_ssm_size() -> int:
     return ssm_size
 
 
-def get_tensor_model_parallel_gate_rank() -> int:
+def get_tensor_model_parallel_gate_rank(rotation: int = 0) -> int:
     """Return the current worker's rank within the Mamba gate."""
     gate_size = get_tensor_model_parallel_gate_size()
     tp_rank = get_tensor_model_parallel_rank()
-    if tp_rank >= gate_size:
+    offset = (tp_rank - rotation) % get_tensor_model_parallel_world_size()
+    if offset >= gate_size:
         raise RuntimeError(f"Tensor-parallel rank {tp_rank} is outside the Mamba gate.")
-    return tp_rank
+    return offset
 
 
-def get_tensor_model_parallel_ssm_rank() -> int:
+def get_tensor_model_parallel_ssm_rank(rotation: int = 0) -> int:
     """Return the current worker's rank within the Mamba SSM."""
     gate_size = get_tensor_model_parallel_gate_size()
     tp_rank = get_tensor_model_parallel_rank()
-    if tp_rank < gate_size:
+    offset = (tp_rank - rotation) % get_tensor_model_parallel_world_size()
+    if offset < gate_size:
         raise RuntimeError(f"Tensor-parallel rank {tp_rank} is outside the Mamba SSM.")
-    return tp_rank - gate_size
+    return offset - gate_size
 
 
 def get_node_count() -> int:
@@ -2116,10 +2128,9 @@ def get_node_count() -> int:
 
 def destroy_model_parallel():
     """Set the groups to none and destroy them."""
-    global _MAMBA_BRANCH
-    if _MAMBA_BRANCH is not None:
-        _MAMBA_BRANCH.destroy()
-    _MAMBA_BRANCH = None
+    for group in _MAMBA_BRANCH_GROUPS:
+        group.destroy()
+    _MAMBA_BRANCH_GROUPS.clear()
 
     global _TP
 

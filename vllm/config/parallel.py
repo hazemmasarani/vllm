@@ -123,6 +123,8 @@ class ParallelConfig:
     """Number of tensor parallel groups."""
     enable_sg_parallel: bool = False
     """Run the Mamba-1 SSM and gate on separate tensor-parallel ranks."""
+    sg_rotate_roles: bool = False
+    """Shift the gate ranks by one tensor-parallel rank per Mamba mixer."""
     tensor_parallel_ssm_size: int | None = Field(default=None, ge=1)
     """Requested number of tensor-parallel ranks for the Mamba SSM."""
     tensor_parallel_gate_size: int | None = Field(default=None, ge=1)
@@ -447,6 +449,8 @@ class ParallelConfig:
     def _validate_parallel_config(self) -> Self:
         ssm_size = self.tensor_parallel_ssm_size
         gate_size = self.tensor_parallel_gate_size
+        if self.sg_rotate_roles and not self.enable_sg_parallel:
+            raise ValueError("--sg-rotate-roles requires --enable-sg-parallel.")
         if self.enable_sg_parallel:
             if ssm_size is None or gate_size is None:
                 raise ValueError(

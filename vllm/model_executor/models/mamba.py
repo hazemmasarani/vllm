@@ -11,17 +11,14 @@ from transformers import MambaConfig
 
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, ModelConfig, VllmConfig
-from vllm.distributed.parallel_state import (
-    get_pp_group,
-    get_tensor_model_parallel_gate_size,
-    get_tensor_model_parallel_rank,
-)
+from vllm.distributed.parallel_state import get_pp_group
 from vllm.logger import init_logger
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.mamba_mixer import MambaMixer
 from vllm.model_executor.layers.mamba.mamba_mixer_gate import MambaMixerGate
 from vllm.model_executor.layers.mamba.mamba_mixer_ssm import MambaMixerSSM
+from vllm.model_executor.layers.mamba.mamba_sg import MambaSGExchange
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateCopyFunc,
     MambaStateCopyFuncCalculator,
@@ -64,21 +61,23 @@ class MambaDecoderLayer(nn.Module):
         is_lora_enabled: bool | None = False,
         prefix: str = "",
         *,
-        mixer_cls: type[MambaMixer | MambaMixerGate | MambaMixerSSM] = MambaMixer,
+        sg_exchange: MambaSGExchange | None = None,
     ) -> None:
         super().__init__()
         self.config = config
         self.is_falcon_mamba = config.model_type == "falcon_mamba"
         self.is_lora_enabled = is_lora_enabled
         mixer_rms_eps = config.mixer_rms_eps if self.is_falcon_mamba else None
-        if mixer_cls is MambaMixerGate:
+        if sg_exchange is not None and sg_exchange.is_gate:
             self.mixer = MambaMixerGate(
                 hidden_size=config.hidden_size,
                 intermediate_size=config.intermediate_size,
                 use_bias=config.use_bias,
                 prefix=f"{prefix}.mixer",
+                sg_exchange=sg_exchange,
             )
         else:
+            mixer_cls = MambaMixer if sg_exchange is None else MambaMixerSSM
             self.mixer = mixer_cls(
                 hidden_size=config.hidden_size,
                 ssm_state_size=config.state_size,
@@ -95,6 +94,7 @@ class MambaDecoderLayer(nn.Module):
                 model_config=model_config,
                 cache_config=cache_config,
                 prefix=f"{prefix}.mixer",
+                sg_exchange=sg_exchange,
             )
 
         self.norm = RMSNorm(config.hidden_size, eps=config.layer_norm_epsilon)
@@ -128,12 +128,6 @@ class MambaModel(nn.Module):
         lora_config = vllm_config.lora_config
         is_lora_enabled = bool(lora_config)
 
-        mixer_cls: type[MambaMixer | MambaMixerGate | MambaMixerSSM] = MambaMixer
-        if vllm_config.parallel_config.enable_sg_parallel:
-            gate_tp_size = get_tensor_model_parallel_gate_size()
-            tp_rank = get_tensor_model_parallel_rank()
-            mixer_cls = MambaMixerGate if tp_rank < gate_tp_size else MambaMixerSSM
-
         self.config = config
 
         self.vocab_size = config.vocab_size
@@ -143,17 +137,23 @@ class MambaModel(nn.Module):
             config.hidden_size,
         )
 
-        self.start_layer, self.end_layer, self.layers = make_layers(
-            config.num_hidden_layers,
-            lambda prefix: MambaDecoderLayer(
+        def get_layer(prefix: str) -> MambaDecoderLayer:
+            layer_index = int(prefix.rsplit(".", 1)[1])
+            return MambaDecoderLayer(
                 config,
                 model_config=model_config,
                 cache_config=cache_config,
                 quant_config=quant_config,
                 is_lora_enabled=is_lora_enabled,
                 prefix=prefix,
-                mixer_cls=mixer_cls,
-            ),
+                sg_exchange=MambaSGExchange.for_mixer(
+                    vllm_config.parallel_config, config.intermediate_size, layer_index
+                ),
+            )
+
+        self.start_layer, self.end_layer, self.layers = make_layers(
+            config.num_hidden_layers,
+            get_layer,
             prefix=f"{prefix}.layers",
         )
 

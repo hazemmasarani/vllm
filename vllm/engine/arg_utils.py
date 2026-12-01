@@ -472,6 +472,7 @@ class EngineArgs:
     device_ids: list[int | str] | None = None
     tensor_parallel_size: int = ParallelConfig.tensor_parallel_size
     enable_sg_parallel: bool = ParallelConfig.enable_sg_parallel
+    sg_rotate_roles: bool = ParallelConfig.sg_rotate_roles
     tensor_parallel_ssm_size: int | None = ParallelConfig.tensor_parallel_ssm_size
     tensor_parallel_gate_size: int | None = ParallelConfig.tensor_parallel_gate_size
     prefill_context_parallel_size: int = ParallelConfig.prefill_context_parallel_size
@@ -1016,6 +1017,9 @@ class EngineArgs:
         )
         parallel_group.add_argument(
             "--enable-sg-parallel", **parallel_kwargs["enable_sg_parallel"]
+        )
+        parallel_group.add_argument(
+            "--sg-rotate-roles", **parallel_kwargs["sg_rotate_roles"]
         )
         parallel_group.add_argument(
             "--tensor-parallel-ssm-size", **parallel_kwargs["tensor_parallel_ssm_size"]
@@ -2108,6 +2112,7 @@ class EngineArgs:
             pipeline_parallel_size=self.pipeline_parallel_size,
             tensor_parallel_size=self.tensor_parallel_size,
             enable_sg_parallel=self.enable_sg_parallel,
+            sg_rotate_roles=self.sg_rotate_roles,
             tensor_parallel_ssm_size=self.tensor_parallel_ssm_size,
             tensor_parallel_gate_size=self.tensor_parallel_gate_size,
             prefill_context_parallel_size=self.prefill_context_parallel_size,

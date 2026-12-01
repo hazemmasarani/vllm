@@ -8,9 +8,5 @@ from vllm.model_executor.layers.mamba.mamba_sg import MambaSGExchange
 class MambaMixerSSM(MambaMixer):
     """Run the Mamba recurrence and exchange its ungated output."""
 
-    def __init__(self, *, intermediate_size: int, **kwargs):
-        super().__init__(
-            intermediate_size=intermediate_size,
-            sg_exchange=MambaSGExchange(intermediate_size, is_gate=False),
-            **kwargs,
-        )
+    def __init__(self, *, sg_exchange: MambaSGExchange, **kwargs):
+        super().__init__(sg_exchange=sg_exchange, **kwargs)

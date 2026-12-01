@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from typing import TYPE_CHECKING
+
 import torch
 
 from vllm.distributed.parallel_state import (
@@ -15,23 +17,41 @@ from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelL
 from vllm.model_executor.parameter import BasevLLMParameter
 from vllm.platforms import current_platform
 
+if TYPE_CHECKING:
+    from vllm.config import ParallelConfig
+
 
 class MambaSGExchange:
     """Exchange matching gate and scan channels between Mamba branches."""
 
-    def __init__(self, intermediate_size: int, *, is_gate: bool):
+    @classmethod
+    def for_mixer(
+        cls, parallel_config: "ParallelConfig", intermediate_size: int, mixer_index: int
+    ) -> "MambaSGExchange | None":
+        if not parallel_config.enable_sg_parallel:
+            return None
+        return cls(
+            intermediate_size,
+            rotation=mixer_index if parallel_config.sg_rotate_roles else 0,
+        )
+
+    def __init__(self, intermediate_size: int, *, rotation: int = 0):
         gate_size = get_tensor_model_parallel_gate_size()
         ssm_size = get_tensor_model_parallel_ssm_size()
-        self.exchange_group = get_tp_group().device_group
+        tp_group = get_tp_group()
+        tp_size = tp_group.world_size
+        rotation %= tp_size
+        self.is_gate = (tp_group.rank_in_group - rotation) % tp_size < gate_size
+        self.exchange_group = tp_group.device_group
         self.intermediate_size = intermediate_size
-        self.tp_size = gate_size if is_gate else ssm_size
+        self.tp_size = gate_size if self.is_gate else ssm_size
         self.tp_rank = (
-            get_tensor_model_parallel_gate_rank()
-            if is_gate
-            else get_tensor_model_parallel_ssm_rank()
+            get_tensor_model_parallel_gate_rank(rotation)
+            if self.is_gate
+            else get_tensor_model_parallel_ssm_rank(rotation)
         )
         self.branch_group = (
-            get_mamba_branch_group().device_group if self.tp_size > 1 else None
+            get_mamba_branch_group(rotation).device_group if self.tp_size > 1 else None
         )
         self.uneven = gate_size != ssm_size
 
@@ -39,14 +59,20 @@ class MambaSGExchange:
         start = self.tp_rank * width
         end = start + width
 
-        peer_size = ssm_size if is_gate else gate_size
+        peer_size = ssm_size if self.is_gate else gate_size
         peer_width = intermediate_size // peer_size
-        self.split_sizes = [0] * (gate_size + ssm_size)
+        first_peer = rotation + (gate_size if self.is_gate else 0)
+        self.split_sizes = [0] * tp_size
+        wrapped_channels = 0
         for peer_rank in range(peer_size):
             lo = max(start, peer_rank * peer_width)
             hi = min(end, (peer_rank + 1) * peer_width)
-            index = gate_size + peer_rank if is_gate else peer_rank
-            self.split_sizes[index] = max(0, hi - lo)
+            channels = max(0, hi - lo)
+            peer = first_peer + peer_rank
+            self.split_sizes[peer % tp_size] = channels
+            if peer >= tp_size:
+                wrapped_channels += channels
+        self.peer_order_shift = wrapped_channels % width
 
     def reduce(self, value: torch.Tensor) -> None:
         if self.branch_group is not None:
@@ -74,11 +100,15 @@ class MambaSGExchange:
         out_proj: RowParallelLinear,
         num_tokens: int,
     ) -> None:
-        # Exchange channel-major tensors so each peer maps to one contiguous
-        # range. Peer rank order is also channel order within each shard.
         if num_tokens < output.shape[0]:
             local = torch.nn.functional.pad(local, (0, output.shape[0] - num_tokens))
-        send = local.contiguous()
+        # All-to-all orders shards by physical peer rank. The wrapped peers
+        # hold the last logical channels but come first in physical order.
+        send = (
+            local.roll(self.peer_order_shift, dims=0)
+            if self.peer_order_shift
+            else local.contiguous()
+        )
         recv = torch.empty_like(send)
         torch.distributed.all_to_all_single(
             recv,
@@ -87,7 +117,10 @@ class MambaSGExchange:
             input_split_sizes=self.split_sizes,
             group=self.exchange_group,
         )
-        gated = (send * recv).transpose(0, 1).contiguous()
+        gated = send * recv
+        if self.peer_order_shift:
+            gated = gated.roll(-self.peer_order_shift, dims=0)
+        gated = gated.transpose(0, 1).contiguous()
 
         # Different shard boundaries introduce different rounding in the
         # branch-local sums. Accumulate those projections in FP32.

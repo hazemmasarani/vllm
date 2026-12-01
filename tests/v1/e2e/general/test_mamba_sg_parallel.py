@@ -2,15 +2,80 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import json
+from types import SimpleNamespace
 
 import pytest
 import torch
 from transformers import JambaConfig, JambaForCausalLM, MambaConfig, MambaForCausalLM
 
 from vllm import SamplingParams
+from vllm.config import ParallelConfig
+from vllm.distributed import parallel_state
+from vllm.model_executor.layers.mamba.mamba_sg import MambaSGExchange
 from vllm.platforms import current_platform
+from vllm.v1.kv_cache_interface import MambaSpec
 
 from ....utils import multi_gpu_test
+
+
+@pytest.mark.parametrize(("tp_size", "gate_size"), [(8, 2), (3, 1), (3, 2)])
+def test_mamba_sg_rotation_keeps_shards_aligned(monkeypatch, tp_size, gate_size):
+    from vllm import config
+
+    parallel_config = ParallelConfig(
+        tensor_parallel_size=tp_size,
+        enable_sg_parallel=True,
+        sg_rotate_roles=True,
+        tensor_parallel_gate_size=gate_size,
+        tensor_parallel_ssm_size=tp_size - gate_size,
+        distributed_executor_backend="mp",
+    )
+    monkeypatch.setattr(
+        config,
+        "get_current_vllm_config",
+        lambda: SimpleNamespace(parallel_config=parallel_config),
+    )
+    tp_group = SimpleNamespace(world_size=tp_size, rank_in_group=0, device_group=None)
+    monkeypatch.setattr(parallel_state, "_TP", tp_group)
+    monkeypatch.setattr(parallel_state, "_MAMBA_BRANCH_GROUPS", [tp_group] * tp_size)
+
+    ssm_counts = [0] * tp_size
+    for layer in range(tp_size):
+        exchanges = []
+        for rank in range(tp_size):
+            tp_group.rank_in_group = rank
+            exchanges.append(MambaSGExchange.for_mixer(parallel_config, 12, layer))
+        for rank, exchange in enumerate(exchanges):
+            ssm_counts[rank] += not exchange.is_gate
+            width = 12 // exchange.tp_size
+            channels = torch.arange(
+                exchange.tp_rank * width, (exchange.tp_rank + 1) * width
+            )
+            packed = channels.roll(exchange.peer_order_shift)
+            for peer_rank, chunk in enumerate(packed.split(exchange.split_sizes)):
+                peer = exchanges[peer_rank]
+                assert chunk.numel() == peer.split_sizes[rank]
+                if exchange.is_gate == peer.is_gate:
+                    assert chunk.numel() == 0
+                else:
+                    peer_width = 12 // peer.tp_size
+                    lo = max(exchange.tp_rank * width, peer.tp_rank * peer_width)
+                    hi = min(
+                        (exchange.tp_rank + 1) * width, (peer.tp_rank + 1) * peer_width
+                    )
+                    assert chunk.tolist() == list(range(lo, hi))
+    assert ssm_counts == [tp_size - gate_size] * tp_size
+    if tp_size == 8:
+        assert "".join("G" if x.is_gate else "S" for x in exchanges) == "GSSSSSSG"
+
+
+class MambaCacheLayout:
+    def ssm_layer_indices(self):
+        return [
+            int(name.split(".layers.")[1].split(".")[0])
+            for name, spec in self.get_kv_cache_spec().items()
+            if isinstance(spec, MambaSpec)
+        ]
 
 
 def assert_matching_logits(baseline, split, vocab_size):
@@ -76,13 +141,16 @@ def test_mamba_ssm_gate_logits_match_tensor_parallel(vllm_runner, tmp_path):
             return runner.llm.generate(prompts, sampling_params, use_tqdm=False)
 
     baseline = generate()
-    split = generate(
+    split_config = dict(
         enable_sg_parallel=True,
         tensor_parallel_gate_size=1,
         tensor_parallel_ssm_size=1,
     )
-
-    assert_matching_logits(baseline, split, vocab_size)
+    fixed = generate(**split_config)
+    rotated = generate(**split_config, sg_rotate_roles=True)
+    assert_matching_logits(baseline, fixed, vocab_size)
+    assert_matching_logits(baseline, rotated, vocab_size)
+    assert_matching_logits(fixed, rotated, vocab_size)
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
@@ -166,14 +234,26 @@ def test_jamba_ssm_gate_logits_match_tensor_parallel(
             max_num_batched_tokens=32,
             max_num_seqs=2,
             gpu_memory_utilization=0.2,
+            worker_extension_cls=f"{__name__}.MambaCacheLayout",
             **kwargs,
         ) as runner:
+            if kwargs.get("sg_rotate_roles"):
+                assert runner.llm.collective_rpc("ssm_layer_indices") == [
+                    [2],
+                    [],
+                    [0],
+                    [0, 2],
+                ]
             return runner.llm.generate(prompts, params, use_tqdm=False)
 
     baseline = generate()
-    split = generate(
+    split_config = dict(
         enable_sg_parallel=True,
         tensor_parallel_gate_size=2,
         tensor_parallel_ssm_size=2,
     )
-    assert_matching_logits(baseline, split, config.vocab_size)
+    fixed = generate(**split_config)
+    rotated = generate(**split_config, sg_rotate_roles=True)
+    assert_matching_logits(baseline, fixed, config.vocab_size)
+    assert_matching_logits(baseline, rotated, config.vocab_size)
+    assert_matching_logits(fixed, rotated, config.vocab_size)

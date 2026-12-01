@@ -23,10 +23,11 @@ class MambaMixerGate(PluggableLayer):
         intermediate_size: int,
         use_bias: bool,
         prefix: str,
+        sg_exchange: MambaSGExchange,
     ):
         super().__init__()
         self.prefix = prefix
-        self.exchange = MambaSGExchange(intermediate_size, is_gate=True)
+        self.exchange = sg_exchange
         self.in_proj = MambaSGInputProjection(
             hidden_size,
             intermediate_size,

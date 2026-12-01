@@ -12,11 +12,7 @@ from transformers import JambaConfig
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, ModelConfig, VllmConfig
 from vllm.distributed import get_tensor_model_parallel_world_size
-from vllm.distributed.parallel_state import (
-    get_pp_group,
-    get_tensor_model_parallel_gate_size,
-    get_tensor_model_parallel_rank,
-)
+from vllm.distributed.parallel_state import get_pp_group
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import (
     FusedMoE,
@@ -32,6 +28,7 @@ from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.mamba_mixer import MambaMixer
 from vllm.model_executor.layers.mamba.mamba_mixer_gate import MambaMixerGate
 from vllm.model_executor.layers.mamba.mamba_mixer_ssm import MambaMixerSSM
+from vllm.model_executor.layers.mamba.mamba_sg import MambaSGExchange
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateCopyFunc,
     MambaStateCopyFuncCalculator,
@@ -131,21 +128,23 @@ class JambaMambaDecoderLayer(nn.Module):
         quant_config: QuantizationConfig | None = None,
         is_lora_enabled: bool | None = False,
         prefix: str = "",
-        mixer_cls: type[MambaMixer | MambaMixerGate] = MambaMixer,
+        sg_exchange: MambaSGExchange | None = None,
         **kwargs,
     ) -> None:
         super().__init__()
         self.config = config
         self.is_lora_enabled = is_lora_enabled
         intermediate_size = config.mamba_expand * config.hidden_size
-        if mixer_cls is MambaMixerGate:
+        if sg_exchange is not None and sg_exchange.is_gate:
             self.mamba = MambaMixerGate(
                 hidden_size=config.hidden_size,
                 intermediate_size=intermediate_size,
                 use_bias=config.mamba_proj_bias,
                 prefix=f"{prefix}.mixer",
+                sg_exchange=sg_exchange,
             )
         else:
+            mixer_cls = MambaMixer if sg_exchange is None else MambaMixerSSM
             self.mamba = mixer_cls(
                 hidden_size=config.hidden_size,
                 ssm_state_size=config.mamba_d_state,
@@ -161,6 +160,7 @@ class JambaMambaDecoderLayer(nn.Module):
                 model_config=model_config,
                 cache_config=cache_config,
                 prefix=f"{prefix}.mixer",
+                sg_exchange=sg_exchange,
             )
 
         num_experts = config.layers_num_experts[layer_idx]
@@ -338,18 +338,29 @@ class JambaModel(nn.Module):
         )
 
         is_lora_enabled = bool(vllm_config.lora_config)
-        mixer_cls: type[MambaMixer | MambaMixerGate] = MambaMixer
-        if vllm_config.parallel_config.enable_sg_parallel:
-            mixer_cls = (
-                MambaMixerGate
-                if get_tensor_model_parallel_rank()
-                < get_tensor_model_parallel_gate_size()
-                else MambaMixerSSM
+        layer_types = config.layers_block_type
+        mixer_indices = {
+            layer_idx: mixer_idx
+            for mixer_idx, layer_idx in enumerate(
+                idx
+                for idx, layer_type in enumerate(layer_types)
+                if layer_type == "mamba"
             )
+        }
 
         def get_layer(prefix: str):
             layer_idx = int(prefix.rsplit(".", 1)[1])
-            layer_class = ALL_DECODER_LAYER_TYPES[config.layers_block_type[layer_idx]]
+            layer_class = ALL_DECODER_LAYER_TYPES[layer_types[layer_idx]]
+            mixer_idx = mixer_indices.get(layer_idx)
+            sg_exchange = (
+                MambaSGExchange.for_mixer(
+                    vllm_config.parallel_config,
+                    config.mamba_expand * config.hidden_size,
+                    mixer_idx,
+                )
+                if mixer_idx is not None
+                else None
+            )
             return layer_class(
                 config,
                 layer_idx,
@@ -358,7 +369,7 @@ class JambaModel(nn.Module):
                 quant_config=quant_config,
                 prefix=prefix,
                 is_lora_enabled=is_lora_enabled,
-                mixer_cls=mixer_cls,
+                sg_exchange=sg_exchange,
             )
 
         self.start_layer, self.end_layer, self.layers = make_layers(
